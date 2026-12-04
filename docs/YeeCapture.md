@@ -117,6 +117,10 @@ COD 使用 [platform launch wrapper 路线](../.agents/skills/attach-game/refere
 
 ## 已验证行为
 
+2026-12-04 分批提交验证：在独立源码目录中排除三处未提交的捕获端 AS 时序修改后，重新构建 x64 Release yeecapture.dll 与 yeecapturecmd.exe 通过。默认、目标（大小写匹配）、非目标三种模式的 LoadLibraryEx/CreateProcess/GetProcAddress/DXGI 异常后恢复结果与原生对照一致，capture-scope 日志分别确认 graphics-capture 和 process-tracking-only；非法 capture-exe 路径返回 1。IAT normal/swapped/no-lookup/rebound 四组真实调用及 factory 包装检查通过，并核对错绑诊断。旧 compact-before 捕获以 70,016/2,560-byte 尺寸差异明确失败，合法 compact-after-reuse 捕获单次回放返回 0。七个 PowerShell 脚本解析、相对文档链接和差异空白检查通过；此次未重新运行真实游戏附加或验证跨队列 AS 捕获。
+
+COD SP26 历史诊断已归档至 [COD SP26 诊断记录](YeeCapture-COD-SP26.md)。2026-10-17 已验证正常启动链、目标 D3D12 attach 和原生 RDC 写盘；捕获后的持续稳定性未确认。2026-10-18 使用含未提交 AS 时序实验的构建再次写出 frame8314；新关卡 RDC 回放仍待验证。日常步骤见 [COD 配方](../.agents/skills/attach-game/references/games/cod-sp26.md)。
+
 2026-12-04 skill 整理静态检查：七个 PowerShell 脚本解析通过；AFOP 两个专用脚本与迁移前内容一致。此次目录整理未重新运行游戏 attach/capture/replay。
 
 2026-10-18 回放尺寸保护历史验证：含该保护的实验构建重放旧 COD frame17467 时，对 ResourceId::159435 的 445,056/286,080-byte 尺寸差异返回 APIReplayFailed；该次没有再次 device lost。此结果仅证明拒绝错误恢复，不表示修好了旧 RDC 或捕获端时序。
