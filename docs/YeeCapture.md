@@ -20,6 +20,10 @@
 7. 允许 Streamline 启动阶段所需的只读 NVAPI GPU/驱动发现查询，并记录每个 NVAPI ID 的首个路由结果；未开放全部 vendor extension。
 8. 增加 `yeecapturecmd targetcapture`，并提供 AFOP 专用及可配置的 launcher-managed game early-attach skills，不再依赖 `analysis` 下的临时工具。
 9. 增加 `ID3D12Device15` 的接口包装和六类 `TryCreate*` 描述符创建路径，保留驱动 HRESULT，并复用已有描述符捕获/回放记录。
+10. DXGI factory hook 保留原生参数异常来源，并在 SEH 退出时清理递归标记，避免调用方捕获异常后后续合法 factory 创建跳过包装。
+11. Windows `LoadLibraryExA/W` hook 对空文件名或非空保留 `hFile` 参数先调用原生函数，保留参数校验顺序；避免宽字符路径预检查把原生参数错误变成访问异常。
+12. Windows 进程创建 hook 不预写调用方的 `PROCESS_INFORMATION`，NULL 输出指针交给原生 API 校验；保留原生错误码，仅在创建成功后恢复子线程，SEH 退出时清理递归标记。
+13. Windows `GetProcAddress` hook 在内部模块查询后恢复调用方原有错误码再调用原生 API，并保留其返回后的错误状态，避免无条件清零线程错误码。
 
 ## 当前提交记录
 
@@ -36,6 +40,7 @@
 | `2545a1463` | `Add NVIDIA discovery compatibility and diagnostics` | 只读 NVAPI discovery 白名单、`NVAPI_QUERY` 和私有 D3D12 interface 日志 |
 | `ac7b6290a` | `Add early game attach and target capture tools` | 正式 target-control capture 命令及两个 early-attach skills |
 | 按主题定位 | `Fix D3D12 Device15 wrapping for CONTROL Resonant` | Device15 ABI、接口身份与 TryCreate 描述符包装；启动抓帧和回放验证 |
+| 按主题定位 | `Preserve native Windows and DXGI hook behavior` | 原生参数与输出语义、错误码、SEH 后递归状态清理 |
 
 ## 兼容性策略与诊断
 
@@ -88,6 +93,8 @@ yeecapturecmd targetcapture --target=<ID> [--frame=<N>] [--timeout=<seconds>] [-
 `.agents/skills/attach-afop` 处理 AFOP 的 Steam bootstrap 和 Ubisoft launcher child，并验证 D3D12 capture-ready 日志及进程稳定性。`.agents/skills/attach-game-early` 使用 per-game JSON profile 处理其他 launcher-managed 游戏。AFOP 需要专用的 FidelityFX/NVIDIA 兼容策略，不能改用泛化 skill。
 
 ## 已验证行为
+
+2026-10-17 Windows/DXGI hooks 历史验证：x64 Release 构建通过；13 组进程创建失败/NULL 输出对照、LoadLibraryEx 参数对照、GetProcAddress 错误状态及 DXGI 异常后再次创建对照通过。仅这些 API 对照不代表 COD 后续 IAT 错绑或完整关卡兼容性已经解决。
 
 HTGame 使用 `r.FidelityFX.FSR3.UseRHI:1` 和 `FSR3SwapchainProvider` 时，能够成功创建 FSR3 context、调用 `ResizeBuffers/Present`，并避免此前的 swapchain use-after-free 崩溃。
 

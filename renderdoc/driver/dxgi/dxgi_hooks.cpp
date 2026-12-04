@@ -303,16 +303,21 @@ private:
     if(CheckRecurse())
       return real(riid, ppFactory);
 
-    if(ppFactory)
-      *ppFactory = NULL;
+    // Let DXGI handle invalid arguments itself, including any native exception. Always restore
+    // recursion state if the caller catches that exception and creates another factory later.
+    __try
+    {
+      HRESULT ret = real(riid, ppFactory);
 
-    HRESULT ret = real(riid, ppFactory);
+      if(SUCCEEDED(ret))
+        RefCountDXGIObject::HandleWrap(name, riid, ppFactory);
 
-    if(SUCCEEDED(ret))
-      RefCountDXGIObject::HandleWrap(name, riid, ppFactory);
-
-    EndRecurse();
-    return ret;
+      return ret;
+    }
+    __finally
+    {
+      EndRecurse();
+    }
   }
 
   HRESULT CreateFactory2_Internal(PFN_CREATE_DXGI_FACTORY2 real, const char *name, UINT Flags,
@@ -321,16 +326,19 @@ private:
     if(CheckRecurse())
       return real(Flags, riid, ppFactory);
 
-    if(ppFactory)
-      *ppFactory = NULL;
+    __try
+    {
+      HRESULT ret = real(Flags, riid, ppFactory);
 
-    HRESULT ret = real(Flags, riid, ppFactory);
+      if(SUCCEEDED(ret))
+        RefCountDXGIObject::HandleWrap(name, riid, ppFactory);
 
-    if(SUCCEEDED(ret))
-      RefCountDXGIObject::HandleWrap(name, riid, ppFactory);
-
-    EndRecurse();
-    return ret;
+      return ret;
+    }
+    __finally
+    {
+      EndRecurse();
+    }
   }
 
   static HRESULT WINAPI CreateDXGIFactory_hook(__in REFIID riid, __out void **ppFactory)

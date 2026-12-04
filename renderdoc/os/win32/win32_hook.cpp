@@ -821,6 +821,11 @@ static bool IsAPISet(const char *filename)
 
 HMODULE WINAPI Hooked_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE fileHandle, DWORD flags)
 {
+  // Let the native loader validate null names and the reserved file handle before inspecting the
+  // filename or passing it to an interceptor. Preserve its result and parameter-validation order.
+  if(lpLibFileName == NULL || fileHandle != NULL)
+    return LoadLibraryExA(lpLibFileName, fileHandle, flags);
+
   bool dohook = true;
 
   if(s_HookData->libraryIntercept)
@@ -856,6 +861,11 @@ HMODULE WINAPI Hooked_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE fileHandle, DW
 
 HMODULE WINAPI Hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE fileHandle, DWORD flags)
 {
+  // In particular, the native wide-character loader rejects a non-NULL reserved file handle without
+  // reading the filename. Looking for path separators first can turn that failure into an AV.
+  if(lpLibFileName == NULL || fileHandle != NULL)
+    return LoadLibraryExW(lpLibFileName, fileHandle, flags);
+
   bool dohook = true;
 
   if(s_HookData->libraryIntercept)
@@ -930,6 +940,9 @@ FARPROC WINAPI Hooked_GetProcAddress(HMODULE mod, const LPCSTR func)
   if(mod == NULL || func == NULL || mod == s_HookData->ownmodule)
     return GetProcAddress(mod, func);
 
+  // Internal module lookups must not replace the caller's error state before the real API runs.
+  const DWORD previousError = GetLastError();
+
 #if ENABLED(VERBOSE_DEBUG_HOOK)
   if(OrdinalAsString((void *)func))
     RDCDEBUG("Hooked_GetProcAddress(%p, %p)", mod, func);
@@ -986,7 +999,7 @@ FARPROC WINAPI Hooked_GetProcAddress(HMODULE mod, const LPCSTR func)
           RDCERR("Unexpected ordinal - lower than ordinalbase %u for %s",
                  (uint32_t)it->second.OrdinalBase, it->first.c_str());
 
-          SetLastError(S_OK);
+          SetLastError(previousError);
           return GetProcAddress(mod, func);
         }
 
@@ -997,7 +1010,7 @@ FARPROC WINAPI Hooked_GetProcAddress(HMODULE mod, const LPCSTR func)
           RDCERR("Unexpected ordinal - higher than fetched ordinal names (%u) for %s",
                  (uint32_t)it->second.OrdinalNames.size(), it->first.c_str());
 
-          SetLastError(S_OK);
+          SetLastError(previousError);
           return GetProcAddress(mod, func);
         }
 
@@ -1014,13 +1027,15 @@ FARPROC WINAPI Hooked_GetProcAddress(HMODULE mod, const LPCSTR func)
           std::lower_bound(it->second.FunctionHooks.begin(), it->second.FunctionHooks.end(), search);
       if(found != it->second.FunctionHooks.end() && !(search < *found))
       {
+        SetLastError(previousError);
         FARPROC realfunc = GetProcAddress(mod, func);
+        DWORD nativeError = GetLastError();
 
 #if ENABLED(VERBOSE_DEBUG_HOOK)
         RDCDEBUG("Found hooked function, returning hook pointer %p", found->hook);
 #endif
 
-        SetLastError(S_OK);
+        SetLastError(nativeError);
 
         if(realfunc == NULL)
           return NULL;
@@ -1034,7 +1049,7 @@ FARPROC WINAPI Hooked_GetProcAddress(HMODULE mod, const LPCSTR func)
   RDCDEBUG("No matching hook found, returning original");
 #endif
 
-  SetLastError(S_OK);
+  SetLastError(previousError);
 
   return GetProcAddress(mod, func);
 }

@@ -245,32 +245,43 @@ private:
     return syshooks.WSACleanup()();
   }
 
-  static BOOL WINAPI
-  Hooked_CreateProcess(const char *entryPoint,
-                       std::function<BOOL(DWORD dwCreationFlags, LPVOID pEnvironment,
-                                          LPPROCESS_INFORMATION lpProcessInformation)>
-                           realFunc,
-                       DWORD dwCreationFlags, bool inject, LPVOID pEnvironment,
-                       LPPROCESS_INFORMATION lpProcessInformation)
+  using CreateProcessFunction =
+      std::function<BOOL(DWORD, LPVOID, LPPROCESS_INFORMATION)>;
+
+  static BOOL WINAPI Hooked_CreateProcess(const char *entryPoint,
+                                         const CreateProcessFunction &realFunc,
+                                         DWORD dwCreationFlags, bool inject, LPVOID pEnvironment,
+                                         LPPROCESS_INFORMATION lpProcessInformation)
   {
+    // A missing output pointer must retain the native API's validation and side effects.
+    if(lpProcessInformation == NULL)
+      return realFunc(dwCreationFlags, pEnvironment, lpProcessInformation);
+
     bool recursive = syshooks.CheckRecurse();
 
     if(recursive)
       return realFunc(dwCreationFlags, pEnvironment, lpProcessInformation);
 
-    PROCESS_INFORMATION dummy;
-    RDCEraseEl(dummy);
-
-    // not sure if this is valid, but I need the PID so I'll fill in my own struct to ensure that.
-    if(lpProcessInformation == NULL)
+    __try
     {
-      lpProcessInformation = &dummy;
+      return CreateProcessInternal(entryPoint, realFunc, dwCreationFlags, inject, pEnvironment,
+                                   lpProcessInformation);
     }
-    else
+    __finally
     {
-      *lpProcessInformation = dummy;
+      // Callers can handle native parameter-validation exceptions and create another child later.
+      DWORD lastError = GetLastError();
+      syshooks.EndRecurse();
+      SetLastError(lastError);
     }
+  }
 
+  static BOOL WINAPI CreateProcessInternal(const char *entryPoint,
+                                           const CreateProcessFunction &realFunc,
+                                           DWORD dwCreationFlags, bool inject, LPVOID pEnvironment,
+                                           LPPROCESS_INFORMATION lpProcessInformation)
+  {
+    // Do not clear the caller's output. Native validation can reject a call without touching it.
     bool resume = (dwCreationFlags & CREATE_SUSPENDED) == 0;
     dwCreationFlags |= CREATE_SUSPENDED;
 
@@ -340,7 +351,18 @@ private:
 
     RDCDEBUG("Calling real %s", entryPoint);
     BOOL ret = realFunc(dwCreationFlags, env, lpProcessInformation);
+    DWORD lastError = GetLastError();
     RDCDEBUG("Called real %s", entryPoint);
+
+    if(!ret)
+    {
+      MEMORY_BASIC_INFORMATION outputInfo = {};
+      if(VirtualQuery(lpProcessInformation, &outputInfo, sizeof(outputInfo)) &&
+         (outputInfo.Protect &
+          (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        RDCWARN("%s rejected with error %lu and executable output buffer %p; native output preserved",
+                entryPoint, lastError, lpProcessInformation);
+    }
 
     if(ret && inject)
     {
@@ -355,20 +377,12 @@ private:
         RenderDoc::Inst().AddChildProcess((uint32_t)lpProcessInformation->dwProcessId, res.second);
     }
 
-    if(resume)
+    if(ret && resume)
     {
       ResumeThread(lpProcessInformation->hThread);
     }
 
-    // ensure we clean up after ourselves
-    if(dummy.dwProcessId != 0)
-    {
-      CloseHandle(dummy.hProcess);
-      CloseHandle(dummy.hThread);
-    }
-
-    syshooks.EndRecurse();
-
+    SetLastError(lastError);
     return ret;
   }
 
