@@ -9,6 +9,9 @@ param(
     [string]$ExpectedPath = "",
     [ValidateSet("direct", "launcher-child")][string]$Mode = "direct",
     [string]$LauncherProcessName = "",
+    [string]$LauncherExpectedPath = "",
+    [string[]]$LauncherAcceptParentNames = @(),
+    [ValidateRange(0, 300)][int]$LauncherParentMinimumAgeSeconds = 0,
     [string[]]$AcceptParentNames = @(),
     [string[]]$RejectParentNames = @(),
     [ValidateRange(20, 10000)][int]$StableMilliseconds = 1000,
@@ -69,6 +72,9 @@ $profile = [ordered]@{
     }
     selection = [ordered]@{
         launcherProcessName = ConvertTo-ProcessBaseName $LauncherProcessName
+        launcherExpectedPath = $LauncherExpectedPath
+        launcherAcceptParentNames = @(ConvertTo-NameArray $LauncherAcceptParentNames)
+        launcherParentMinimumAgeSeconds = $LauncherParentMinimumAgeSeconds
         acceptParentNames = @(ConvertTo-NameArray $AcceptParentNames)
         rejectParentNames = @(ConvertTo-NameArray $RejectParentNames)
         stableMilliseconds = $StableMilliseconds

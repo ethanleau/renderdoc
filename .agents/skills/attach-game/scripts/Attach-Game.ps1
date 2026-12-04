@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ProfilePath,
     [ValidateRange(30, 300)][int]$LaunchTimeoutSeconds = 150,
     [ValidateRange(1, 2)][int]$MaxAttempts = 1,
+    [ValidateRange(0, 2147483647)][int]$VerifyProcessId = 0,
     [switch]$PreflightOnly
 )
 
@@ -10,17 +11,43 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "GameAttach.Common.ps1")
 
-function Wait-ForNamedProcess {
+function Get-MatchingLauncherProcesses {
+    param([object]$ProfileInfo)
+
+    $selection = Get-OptionalProperty $ProfileInfo.Profile "selection"
+    $name = ConvertTo-ProcessBaseName ([string](Get-OptionalProperty $selection "launcherProcessName" ""))
+    $expectedPath = [string](Get-OptionalProperty $selection "launcherExpectedPath" "")
+    $acceptParents = @(ConvertTo-NameArray (Get-OptionalProperty $selection "launcherAcceptParentNames" @()))
+    $parentMinimumAge = [int](Get-OptionalProperty $selection "launcherParentMinimumAgeSeconds" 0)
+
+    foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending)) {
+        if ($expectedPath -or $acceptParents.Count -gt 0 -or $parentMinimumAge -gt 0) {
+            $info = Get-ProcessLaunchInfo -Process $process
+            if (-not (Test-ExpectedTargetPath -ActualPath $info.Path -ExpectedPath $expectedPath)) { continue }
+            if ($acceptParents.Count -gt 0 -and $acceptParents -inotcontains (ConvertTo-ProcessBaseName $info.ParentName)) { continue }
+            if ($parentMinimumAge -gt 0) {
+                try {
+                    $parent = Get-Process -Id $info.ParentId -ErrorAction Stop
+                    # Measure age at launcher creation so a short-lived relay cannot age into eligibility.
+                    if (($process.StartTime - $parent.StartTime).TotalSeconds -lt $parentMinimumAge) { continue }
+                }
+                catch { continue }
+            }
+        }
+        $process
+    }
+}
+
+function Wait-ForProfileLauncher {
     param(
-        [string]$ProcessName,
+        [object]$ProfileInfo,
         [datetime]$NotBefore,
         [int]$TimeoutSeconds
     )
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        foreach ($process in @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
-                Sort-Object StartTime -Descending)) {
+        foreach ($process in @(Get-MatchingLauncherProcesses -ProfileInfo $ProfileInfo)) {
             try {
                 if ($process.StartTime -ge $NotBefore.AddSeconds(-1)) {
                     return $process
@@ -30,7 +57,7 @@ function Wait-ForNamedProcess {
         }
         Start-Sleep -Milliseconds 20
     }
-    throw "Process '$ProcessName' did not appear within $TimeoutSeconds seconds."
+    throw "No dedicated launcher satisfied the profile selection rules within $TimeoutSeconds seconds."
 }
 
 function Wait-ForSelectedTarget {
@@ -224,18 +251,28 @@ $lastError = ""
 for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
     try {
         Write-Host "Game attach attempt $attempt of $MaxAttempts"
-        Stop-ExistingProfileTarget -ProfileInfo $profileInfo
+        if ($VerifyProcessId -eq 0) {
+            Stop-ExistingProfileTarget -ProfileInfo $profileInfo
+        }
 
         $target = $null
         $targetIdent = [uint32]0
         $injectedAt = Get-Date
         $launchStarted = Get-Date
 
-        if ($profileInfo.Mode -eq "launcher-child") {
+        if ($VerifyProcessId -gt 0) {
+            $target = Get-Process -Id $VerifyProcessId -ErrorAction Stop
+            if (-not (Test-ProcessMatchesProfileTarget -Process $target -ProfileInfo $profileInfo)) {
+                throw "Verification PID $VerifyProcessId does not match the profile target."
+            }
+            $injectedAt = $target.StartTime
+            $targetIdent = Get-TargetControlIdentForProcess -ProcessId $target.Id
+            Write-Host "Verifying already captured target PID $($target.Id) without restarting or injecting."
+        }
+        elseif ($profileInfo.Mode -eq "launcher-child") {
             $selection = Get-OptionalProperty $profileInfo.Profile "selection"
             $launcherName = ConvertTo-ProcessBaseName ([string](Get-OptionalProperty $selection "launcherProcessName" ""))
-            $launcher = @(Get-Process -Name $launcherName -ErrorAction SilentlyContinue |
-                Sort-Object StartTime -Descending | Select-Object -First 1)
+            $launcher = @(Get-MatchingLauncherProcesses -ProfileInfo $profileInfo | Select-Object -First 1)
 
             if ($launcher.Count -gt 0) {
                 $launcher = $launcher[0]
@@ -244,7 +281,7 @@ for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
             else {
                 $launchStarted = Get-Date
                 Start-ProfileProcess -ProcessConfig (Get-OptionalProperty $profileInfo.Profile "launch") | Out-Null
-                $launcher = Wait-ForNamedProcess -ProcessName $launcherName -NotBefore $launchStarted -TimeoutSeconds ([Math]::Min(60, $LaunchTimeoutSeconds))
+                $launcher = Wait-ForProfileLauncher -ProfileInfo $profileInfo -NotBefore $launchStarted -TimeoutSeconds ([Math]::Min(60, $LaunchTimeoutSeconds))
             }
 
             Write-Host "Injecting child-process capture into dedicated launcher PID $($launcher.Id)..."

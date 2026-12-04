@@ -18,7 +18,7 @@
 5. hook NVIDIA Streamline 的 `sl.interposer.dll` D3D12/DXGI 导出，使通过 interposer 创建的 device 和 factory 仍进入 RenderDoc 包装路径。
 6. 对普通 FidelityFX D3D12 backend context 保持 wrapped device，避免 native device 与 wrapped resources 混用导致 NVIDIA 用户态驱动崩溃。
 7. 允许 Streamline 启动阶段所需的只读 NVAPI GPU/驱动发现查询，并记录每个 NVAPI ID 的首个路由结果；未开放全部 vendor extension。
-8. 增加 `yeecapturecmd targetcapture`，并提供 AFOP 专用及可配置的 launcher-managed game early-attach skills，不再依赖 `analysis` 下的临时工具。
+8. 增加 `yeecapturecmd targetcapture`，并提供统一的 `attach-game` skill，以游戏参考路由到可配置的通用 helper 或 AFOP 专用脚本，不再依赖 `analysis` 下的临时工具。
 9. 增加 `ID3D12Device15` 的接口包装和六类 `TryCreate*` 描述符创建路径，保留驱动 HRESULT，并复用已有描述符捕获/回放记录。
 10. DXGI factory hook 保留原生参数异常来源，并在 SEH 退出时清理递归标记，避免调用方捕获异常后后续合法 factory 创建跳过包装。
 11. Windows `LoadLibraryExA/W` hook 对空文件名或非空保留 `hFile` 参数先调用原生函数，保留参数校验顺序；避免宽字符路径预检查把原生参数错误变成访问异常。
@@ -47,6 +47,7 @@
 | 按主题定位 | `Resolve Windows IAT hooks by bound function address` | 实际 IAT 地址选路、别名、缺失名称表与运行时重绑 |
 | 按主题定位 | `Scope graphics capture to a selected executable` | capture-exe 参数、进程跟踪模式与 ANSI/Unicode 子环境继承 |
 | 按主题定位 | `Validate rebuilt BLAS size before replay copy` | 独立重建缓存、current-size 读回及越界复制前失败 |
+| 按主题定位 | `Unify game attachment workflows and recipes` | attach-game 统一入口、游戏配方、launcher 筛选和既有 PID 验证 |
 
 ## 兼容性策略与诊断
 
@@ -91,7 +92,7 @@ Streamline 观察到的私有 D3D12 device interface `10b90151-4435-4004-9fad-19
 
 2026-10-18 静态审查确认未提交的捕获端实验方案仍有跨队列顺序缺口：实验方案的全局回调数组按 CPU 注册顺序处理，未记录应用的跨队列 Wait/Signal 依赖。若 CPU 先提交队列 A 的等待及 AS copy，再提交队列 B 的源 AS build 和 signal，GPU 实际先 build 后 copy，当前元数据处理却可能先 copy 后 build。即使两个内部 fence 均已完成，注册顺序也不能代表依赖顺序。已有四组独立回归仅使用单队列；这条边界尚未实机复现，不能据此断言当前 COD 帧已受影响。提交该 AS 时序改动前，应补充反向提交的双队列回归，并修正为尊重同队列顺序及跨队列同步依赖；不能简单恢复无序 swap/pop。
 
-### Target-control capture 与 early attach
+### Target-control capture 与 game attach
 
 正式命令为：
 
@@ -104,11 +105,19 @@ yeecapturecmd targetcapture --target=<ID> [--frame=<N>] [--timeout=<seconds>] [-
 - `--connect-only` 只验证 target-control 连接，不截帧。
 - 连接失败返回 2；断开或等待超时返回 3。
 
-`.agents/skills/attach-afop` 处理 AFOP 的 Steam bootstrap 和 Ubisoft launcher child，并验证 D3D12 capture-ready 日志及进程稳定性。`.agents/skills/attach-game-early` 使用 per-game JSON profile 处理其他 launcher-managed 游戏。AFOP 需要专用的 FidelityFX/NVIDIA 兼容策略，不能改用泛化 skill。
+`.agents/skills/attach-game` 是统一入口：先查 `references/games/index.md`，仅加载对应游戏参考。AFOP 使用 `scripts/afop` 下的专用脚本选择 Ubisoft 启动的真实进程，保留其 FidelityFX/NVIDIA 兼容要求和独立 state；其他游戏可使用通用 profile helper 或平台命令包装路线。游戏差异不提升为通用设置。
+
+泛化 profile 的 dedicated launcher 可用 `launcherExpectedPath`、`launcherAcceptParentNames` 和 `launcherParentMinimumAgeSeconds` 筛选；父进程年龄按 launcher 创建时计算，用于区分常驻平台客户端与短暂中转进程。`-VerifyProcessId <PID>` 可验证已经由正常启动流程加载 capture DLL 的目标，复用 DLL、端口、graphics-ready 和稳定性检查，保存相同 capture state，不重启或再次注入。错误 PID 必须被拒绝。
 
 需要只捕获某个后代进程时，可在 Windows `capture` 命令配合 `--opt-hook-children --capture-exe=target.exe` 使用。名称按不区分大小写的完整 basename 匹配，不接受路径或列表；`YEECAPTURE_CAPTURE_EXECUTABLE` 仅设置到启动的捕获进程环境，并通过 ANSI/Unicode 子进程环境块继续传递。日志标记为 `YeeCapture capture scope v1`，区分 `process-tracking-only` 与 `graphics-capture`；非目标进程不注册图形或 Winsock hook，也不执行图形 hook 的 options/remove 回调，保留 loader 和进程创建跟踪。目标控制仍使用 YeeCapture 自身的 WSAStartup，正常配对的应用 WSAStartup/WSACleanup 不会撤销该引用。该选项不修改进程权限或游戏保护设置。
 
+2026-10-18，skill 统一命名为 `attach-game`；early injection 是可选策略，名称不再限制为早期注入。共享流程、schema、排错说明与 `references/games` 案例分层维护，游戏首次成功或方法变化后更新对应参考及索引。原 AFOP 专用脚本只迁移目录，通用入口脚本改名为 `Attach-Game.ps1`；既有本地 profile、state 路径和标记保留。
+
+COD 使用 [platform launch wrapper 路线](../.agents/skills/attach-game/references/platform-launch-wrapper.md)：保留平台原游戏命令，从游戏启动链入口跟踪子进程，仅对渲染 exe 启用图形 hooks，再用 `-VerifyProcessId` 和指定 state 的 preflight 验证。此路线不是新增 profile mode，也不向共享平台客户端注入。具体参数见 [COD 参考](../.agents/skills/attach-game/references/games/cod-sp26.md)；AFOP 差异见 [AFOP 参考](../.agents/skills/attach-game/references/games/afop.md)。日常操作不依赖完整历史诊断文档。skill 分别记录 attach、原生 RDC 写盘、回放验证结果，手动截帧请求只做连接检查并确认游戏未停在错误窗口。
+
 ## 已验证行为
+
+2026-12-04 skill 整理静态检查：七个 PowerShell 脚本解析通过；AFOP 两个专用脚本与迁移前内容一致。此次目录整理未重新运行游戏 attach/capture/replay。
 
 2026-10-18 回放尺寸保护历史验证：含该保护的实验构建重放旧 COD frame17467 时，对 ResourceId::159435 的 445,056/286,080-byte 尺寸差异返回 APIReplayFailed；该次没有再次 device lost。此结果仅证明拒绝错误恢复，不表示修好了旧 RDC 或捕获端时序。
 

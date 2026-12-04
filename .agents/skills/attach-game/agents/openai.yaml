@@ -1,0 +1,4 @@
+interface:
+  display_name: "Attach Game"
+  short_description: "Attach YeeCapture using reusable game capture recipes"
+  default_prompt: "Use $attach-game to select this game's capture recipe, launch or reuse its rendering process, and verify YeeCapture is ready for manual frame capture."
