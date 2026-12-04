@@ -59,8 +59,9 @@ bool ApplyHook(FunctionHook &hook, void **IATentry, bool &already)
 
   {
     SCOPED_LOCK(installedLock);
-    if(s_InstalledHooks.find(IATentry) == s_InstalledHooks.end())
-      s_InstalledHooks[IATentry] = *IATentry;
+    // An application can rebuild its imports after startup. Restore the binding actually replaced
+    // by this patch, rather than a stale value from an earlier binding of the same slot.
+    s_InstalledHooks[IATentry] = *IATentry;
   }
 
   BOOL success = VirtualProtect(IATentry, sizeof(void *), PAGE_READWRITE, &oldProtection);
@@ -146,6 +147,50 @@ struct DllHookset
   }
 };
 
+struct ResolvedIATHooks
+{
+  std::map<void *, rdcarray<FunctionHook *>> addresses;
+
+  ResolvedIATHooks(DllHookset &hookset, const char *dllName)
+  {
+    HMODULE module = hookset.module ? hookset.module : GetModuleHandleA(dllName);
+    for(FunctionHook &hook : hookset.FunctionHooks)
+    {
+      auto add = [this, &hook](void *address) {
+        if(address == NULL)
+          return;
+        rdcarray<FunctionHook *> &aliases = addresses[address];
+        if(std::find(aliases.begin(), aliases.end(), &hook) == aliases.end())
+          aliases.push_back(&hook);
+      };
+
+      add(hook.hook);
+      if(hook.orig)
+        add(*hook.orig);
+      if(module)
+        add((void *)GetProcAddress(module, hook.function.c_str()));
+      for(HMODULE alternate : hookset.altmodules)
+        add((void *)GetProcAddress(alternate, hook.function.c_str()));
+    }
+  }
+
+  FunctionHook *Find(void *address, const char *declaredName)
+  {
+    auto found = addresses.find(address);
+    if(found == addresses.end())
+      return NULL;
+
+    // A name is useful to disambiguate genuine export aliases, but it cannot override a different
+    // resolved address. Rebuilt import tables can retain stale or reordered lookup-table names.
+    if(declaredName)
+      for(FunctionHook *hook : found->second)
+        if(hook->function == declaredName)
+          return hook;
+
+    return found->second[0];
+  }
+};
+
 struct CachedHookData
 {
   bool hookAll = true;
@@ -155,6 +200,7 @@ struct CachedHookData
   Threading::CriticalSection lock;
 
   std::set<rdcstr> ignores;
+  std::set<void **> reportedImportMismatches;
 
   bool missedOrdinals = false;
   std::function<HMODULE(const rdcstr &, HANDLE, DWORD)> libraryIntercept;
@@ -519,161 +565,101 @@ struct CachedHookData
         if(!_stricmp(it->first.c_str(), dllName))
           hookset = &it->second;
 
-      if(hookset && importDesc->OriginalFirstThunk > 0)
+      if(hookset && ownmodule != module)
       {
-        IMAGE_THUNK_DATA *origFirst =
-            (IMAGE_THUNK_DATA *)(baseAddress + importDesc->OriginalFirstThunk);
+        const uintptr_t imageStart = (uintptr_t)baseAddress;
+        const uintptr_t imageEnd = imageStart + optHeader->SizeOfImage;
+        auto inImage = [imageStart, imageEnd](const void *ptr, size_t size) {
+          uintptr_t start = (uintptr_t)ptr;
+          return start >= imageStart && start <= imageEnd && size <= imageEnd - start;
+        };
+
+        IMAGE_THUNK_DATA *lookup = importDesc->OriginalFirstThunk
+                                       ? (IMAGE_THUNK_DATA *)(baseAddress + importDesc->OriginalFirstThunk)
+                                       : NULL;
         IMAGE_THUNK_DATA *first = (IMAGE_THUNK_DATA *)(baseAddress + importDesc->FirstThunk);
+        ResolvedIATHooks resolvedHooks(*hookset, dllName);
 
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-        RDCDEBUG("Hooking imports for %s", dllName);
-#endif
-
-        while(origFirst->u1.AddressOfData)
+        // The bound IAT is authoritative. The lookup table may be absent or no longer correspond to
+        // these slots after the application has rebuilt its imports.
+        while(inImage(first, sizeof(IMAGE_THUNK_DATA)) && first->u1.Function)
         {
-          void **IATentry = (void **)&first->u1.AddressOfData;
-
-          struct hook_find
+          const char *declaredName = NULL;
+          if(lookup && inImage(lookup, sizeof(IMAGE_THUNK_DATA)) && lookup->u1.AddressOfData)
           {
-            bool operator()(const FunctionHook &a, const char *b)
-            {
-              return strcmp(a.function.c_str(), b) < 0;
-            }
-          };
-
 #if ENABLED(RDOC_X64)
-          if(IMAGE_SNAP_BY_ORDINAL64(origFirst->u1.AddressOfData))
+            bool byOrdinal = IMAGE_SNAP_BY_ORDINAL64(lookup->u1.AddressOfData) != FALSE;
 #else
-          if(IMAGE_SNAP_BY_ORDINAL32(origFirst->u1.AddressOfData))
+            bool byOrdinal = IMAGE_SNAP_BY_ORDINAL32(lookup->u1.AddressOfData) != FALSE;
 #endif
-          {
-            // low bits of origFirst->u1.AddressOfData contain an ordinal
-            WORD ordinal = IMAGE_ORDINAL64(origFirst->u1.AddressOfData);
-
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-            RDCDEBUG("Found ordinal import %u", (uint32_t)ordinal);
-#endif
-
-            if(!hookset->OrdinalNames.empty())
+            if(byOrdinal)
             {
+              WORD ordinal = IMAGE_ORDINAL64(lookup->u1.AddressOfData);
               if(ordinal >= hookset->OrdinalBase)
               {
-                // rebase into OrdinalNames index
-                DWORD nameIndex = ordinal - hookset->OrdinalBase;
-
-                // it's perfectly valid to have more functions than names, we only
-                // list those with names - so ignore any others
-                if(nameIndex < hookset->OrdinalNames.size())
-                {
-                  const char *importName = (const char *)hookset->OrdinalNames[nameIndex].c_str();
-
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-                  RDCDEBUG("Located ordinal %u as %s", (uint32_t)ordinal, importName);
-#endif
-
-                  auto found =
-                      std::lower_bound(hookset->FunctionHooks.begin(), hookset->FunctionHooks.end(),
-                                       importName, hook_find());
-
-                  if(found != hookset->FunctionHooks.end() &&
-                     !strcmp(found->function.c_str(), importName) && ownmodule != module)
-                  {
-                    bool already = false;
-                    bool applied;
-                    {
-                      SCOPED_LOCK(lock);
-                      applied = ApplyHook(*found, IATentry, already);
-                    }
-
-                    // if we failed, or if it's already set and we're not doing a missedOrdinals
-                    // second pass, then just bail out immediately as we've already hooked this
-                    // module and there's no point wasting time re-hooking nothing
-                    if(!applied || (already && !missedOrdinals))
-                    {
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-                      RDCDEBUG("Stopping hooking module, %d %d %d", (int)applied, (int)already,
-                               (int)missedOrdinals);
-#endif
-                      FreeLibrary(refcountModHandle);
-                      return;
-                    }
-                  }
-                }
-              }
-              else
-              {
-                RDCERR("Import ordinal is below ordinal base in %s importing module %s", modName,
-                       dllName);
+                DWORD index = ordinal - hookset->OrdinalBase;
+                if(index < hookset->OrdinalNames.size())
+                  declaredName = hookset->OrdinalNames[index].c_str();
               }
             }
             else
             {
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-              RDCDEBUG("missed ordinals, will try again");
-#endif
-              // the very first time we try to apply hooks, we might apply them to a module
-              // before we've looked up the ordinal names for the one it's linking against.
-              // Subsequent times we're only loading one new module - and since it can't
-              // link to itself we will have all ordinal names loaded.
-              //
-              // Setting this flag causes us to do a second pass right at the start
-              missedOrdinals = true;
+              IMAGE_IMPORT_BY_NAME *import =
+                  (IMAGE_IMPORT_BY_NAME *)(baseAddress + lookup->u1.AddressOfData);
+              if(inImage(import, sizeof(IMAGE_IMPORT_BY_NAME)))
+              {
+                const char *name = (const char *)import->Name;
+                if(memchr(name, 0, imageEnd - (uintptr_t)name))
+                  declaredName = name;
+              }
             }
-
-            // continue
-            origFirst++;
-            first++;
-            continue;
+            lookup++;
+          }
+          else
+          {
+            lookup = NULL;
           }
 
-          IMAGE_IMPORT_BY_NAME *import =
-              (IMAGE_IMPORT_BY_NAME *)(baseAddress + origFirst->u1.AddressOfData);
+          void **IATentry = (void **)&first->u1.Function;
+          void *current = *IATentry;
+          FunctionHook *hook = resolvedHooks.Find(current, declaredName);
 
-          const char *importName = (const char *)import->Name;
+          bool namedHook = false;
+          if(declaredName)
+            for(const FunctionHook &candidate : hookset->FunctionHooks)
+              if(candidate.function == declaredName)
+                namedHook = true;
 
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-          RDCDEBUG("Found normal import %s", importName);
-#endif
-
-          auto found = std::lower_bound(hookset->FunctionHooks.begin(),
-                                        hookset->FunctionHooks.end(), importName, hook_find());
-
-          if(found != hookset->FunctionHooks.end() &&
-             !strcmp(found->function.c_str(), importName) && ownmodule != module)
+          if(declaredName && ((hook && hook->function != declaredName) || (!hook && namedHook)))
           {
-            bool already = false;
-            bool applied;
+            bool report = false;
             {
               SCOPED_LOCK(lock);
-              applied = ApplyHook(*found, IATentry, already);
+              report = reportedImportMismatches.insert(IATentry).second;
             }
+            if(report)
+              RDCLOG("IAT binding mismatch in %s: %s!%s slot=%p current=%p selected=%s", modName,
+                     dllName, declaredName, IATentry, current,
+                     hook ? hook->function.c_str() : "native (unhooked)");
+          }
 
-            // if we failed, or if it's already set and we're not doing a missedOrdinals
-            // second pass, then just bail out immediately as we've already hooked this
-            // module and there's no point wasting time re-hooking nothing
-            if(!applied || (already && !missedOrdinals))
+          if(hook)
+          {
+            bool already = false;
+            bool applied = false;
             {
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-              RDCDEBUG("Stopping hooking module, %d %d %d", (int)applied, (int)already,
-                       (int)missedOrdinals);
-#endif
+              SCOPED_LOCK(lock);
+              applied = ApplyHook(*hook, IATentry, already);
+            }
+            if(!applied)
+            {
               FreeLibrary(refcountModHandle);
               return;
             }
           }
 
-          origFirst++;
+          // An earlier installed hook does not prove later slots still have their old bindings.
           first++;
-        }
-      }
-      else
-      {
-        if(hookset)
-        {
-#if ENABLED(VERBOSE_DEBUG_HOOK)
-          RDCDEBUG("!! Invalid IAT found for %s! %u %u", dllName, importDesc->OriginalFirstThunk,
-                   importDesc->FirstThunk);
-#endif
         }
       }
 
