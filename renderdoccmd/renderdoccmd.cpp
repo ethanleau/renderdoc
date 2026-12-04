@@ -191,6 +191,7 @@ private:
   std::string workingDir;
   std::string cmdLine;
   std::string logFile;
+  std::string captureExecutable;
   bool wait_for_exit = false;
 
 public:
@@ -198,6 +199,9 @@ public:
   virtual void AddOptions(cmdline::parser &parser)
   {
     parser.set_footer("<executable> [program arguments]");
+    parser.add<std::string>("capture-exe", 0,
+                            "Windows: enable graphics capture only in this executable basename; "
+                            "other processes retain child-process tracking.", false, "");
     parser.stop_at_rest(true);
   }
   virtual const char *Description() { return "Launches the given executable to capture."; }
@@ -220,6 +224,19 @@ public:
     executable = rest[0];
     workingDir = parser.get<std::string>("working-dir");
     logFile = parser.get<std::string>("capture-file");
+    captureExecutable = parser.get<std::string>("capture-exe");
+    if(captureExecutable.find_first_of("/\\:;") != std::string::npos)
+    {
+      std::cerr << "--capture-exe requires an executable basename, not a path or list." << std::endl;
+      return false;
+    }
+#if !defined(_WIN32)
+    if(!captureExecutable.empty())
+    {
+      std::cerr << "--capture-exe is currently supported only on Windows." << std::endl;
+      return false;
+    }
+#endif
 
     for(size_t i = 1; i < rest.size(); i++)
     {
@@ -244,6 +261,10 @@ public:
     std::cout << std::endl;
 
     rdcarray<EnvironmentModification> env;
+    if(!captureExecutable.empty())
+      env.push_back(EnvironmentModification(EnvMod::Set, EnvSep::NoSep,
+                                             "YEECAPTURE_CAPTURE_EXECUTABLE",
+                                             conv(captureExecutable)));
 
     ExecuteResult res = RENDERDOC_ExecuteAndInject(
         conv(executable), conv(workingDir), conv(cmdLine), env, conv(logFile), opts, wait_for_exit);

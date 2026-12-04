@@ -145,7 +145,8 @@ class LibraryHooks
 {
 public:
   // generic, implemented in hooks.cpp to iterate over all registered libraries
-  static void RegisterHooks();
+  static void RegisterHooks(bool processTrackingOnly = false);
+  static bool IsProcessTrackingOnly();
   static void OptionsUpdated();
   static void RemoveHookCallbacks();
 
@@ -187,6 +188,7 @@ struct LibraryHook
 {
   LibraryHook();
   virtual void RegisterHooks() = 0;
+  virtual bool IsProcessTrackingHook() const { return false; }
   virtual void OptionsUpdated() {}
   virtual void RemoveHooks() {}
 private:

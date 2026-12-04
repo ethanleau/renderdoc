@@ -25,6 +25,7 @@
 12. Windows 进程创建 hook 不预写调用方的 `PROCESS_INFORMATION`，NULL 输出指针交给原生 API 校验；保留原生错误码，仅在创建成功后恢复子线程，SEH 退出时清理递归标记。
 13. Windows `GetProcAddress` hook 在内部模块查询后恢复调用方原有错误码再调用原生 API，并保留其返回后的错误状态，避免无条件清零线程错误码。
 14. Windows 普通 IAT hook 以槽中已解析的函数地址选择 hook，导入名称仅用于区分实际地址相同的别名；支持名称表缺失/错位以及运行时重绑，不再因前一个槽已安装 hook 就跳过后续槽。诊断标记为 `IAT binding mismatch`。
+15. Windows `yeecapturecmd capture --capture-exe=<exe basename>` 可只在指定进程注册图形 hooks，其他进程仅注册 Win32 子进程跟踪 hooks；该选择通过捕获进程环境继承，默认关闭。
 
 ## 当前提交记录
 
@@ -43,6 +44,7 @@
 | 按主题定位 | `Fix D3D12 Device15 wrapping for CONTROL Resonant` | Device15 ABI、接口身份与 TryCreate 描述符包装；启动抓帧和回放验证 |
 | 按主题定位 | `Preserve native Windows and DXGI hook behavior` | 原生参数与输出语义、错误码、SEH 后递归状态清理 |
 | 按主题定位 | `Resolve Windows IAT hooks by bound function address` | 实际 IAT 地址选路、别名、缺失名称表与运行时重绑 |
+| 按主题定位 | `Scope graphics capture to a selected executable` | capture-exe 参数、进程跟踪模式与 ANSI/Unicode 子环境继承 |
 
 ## 兼容性策略与诊断
 
@@ -94,7 +96,11 @@ yeecapturecmd targetcapture --target=<ID> [--frame=<N>] [--timeout=<seconds>] [-
 
 `.agents/skills/attach-afop` 处理 AFOP 的 Steam bootstrap 和 Ubisoft launcher child，并验证 D3D12 capture-ready 日志及进程稳定性。`.agents/skills/attach-game-early` 使用 per-game JSON profile 处理其他 launcher-managed 游戏。AFOP 需要专用的 FidelityFX/NVIDIA 兼容策略，不能改用泛化 skill。
 
+需要只捕获某个后代进程时，可在 Windows `capture` 命令配合 `--opt-hook-children --capture-exe=target.exe` 使用。名称按不区分大小写的完整 basename 匹配，不接受路径或列表；`YEECAPTURE_CAPTURE_EXECUTABLE` 仅设置到启动的捕获进程环境，并通过 ANSI/Unicode 子进程环境块继续传递。日志标记为 `YeeCapture capture scope v1`，区分 `process-tracking-only` 与 `graphics-capture`；非目标进程不注册图形或 Winsock hook，也不执行图形 hook 的 options/remove 回调，保留 loader 和进程创建跟踪。目标控制仍使用 YeeCapture 自身的 WSAStartup，正常配对的应用 WSAStartup/WSACleanup 不会撤销该引用。该选项不修改进程权限或游戏保护设置。
+
 ## 已验证行为
+
+2026-10-17 捕获范围历史验证：x64 Release DLL/CLI 构建通过；六组子进程 scope 回归覆盖默认/目标/非目标模式、大小写及环境继承，非法 basename 被拒绝。非目标不拦截 Winsock，目标控制保留自身的配对 WSA 引用。
 
 2026-10-17 IAT 历史验证：normal/swapped/no-lookup/rebound 四组独立真实调用与对象包装对照通过。诊断标记 `IAT binding mismatch` 记录声明名称、实际地址及选中的 hook；名称不能覆盖已绑定函数的身份。
 

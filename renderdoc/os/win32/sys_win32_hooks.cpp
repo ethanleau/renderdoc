@@ -82,6 +82,8 @@ public:
     m_WSARefCount = 1;
   }
 
+  bool IsProcessTrackingHook() const override { return true; }
+
   void RegisterHooks()
   {
     RDCLOG("Registering Win32 system hooks");
@@ -93,7 +95,8 @@ public:
     LibraryHooks::RegisterLibraryHook("api-ms-win-core-processthreads-l1-1-1.dll", NULL);
     LibraryHooks::RegisterLibraryHook("api-ms-win-core-processthreads-l1-1-2.dll", NULL);
     LibraryHooks::RegisterLibraryHook("shell32.dll", NULL);
-    LibraryHooks::RegisterLibraryHook("ws2_32.dll", NULL);
+    if(!LibraryHooks::IsProcessTrackingOnly())
+      LibraryHooks::RegisterLibraryHook("ws2_32.dll", NULL);
 
     // we want to hook CreateProcess purely so that we can recursively insert our hooks (if we so
     // wish)
@@ -131,8 +134,13 @@ public:
     API112CreateProcessAsUserW.Register("api-ms-win-core-processthreads-l1-1-0.dll",
                                         "CreateProcessAsUserW", API112CreateProcessAsUserW_hook);
 
-    WSAStartup.Register("ws2_32.dll", "WSAStartup", WSAStartup_hook);
-    WSACleanup.Register("ws2_32.dll", "WSACleanup", WSACleanup_hook);
+    // Launcher-only processes need child tracking, not interception of the application's Winsock
+    // lifetime. Our own WSAStartup keeps the control socket alive for balanced application calls.
+    if(!LibraryHooks::IsProcessTrackingOnly())
+    {
+      WSAStartup.Register("ws2_32.dll", "WSAStartup", WSAStartup_hook);
+      WSACleanup.Register("ws2_32.dll", "WSACleanup", WSACleanup_hook);
+    }
 
     m_RecurseSlot = Threading::AllocateTLSSlot();
     Threading::SetTLSValue(m_RecurseSlot, NULL);
@@ -301,6 +309,9 @@ private:
     if(!env)
       env = unicode_env ? (void *)GetEnvironmentStringsW() : (void *)GetEnvironmentStrings();
 
+    // Keep the selected graphics executable across children, including custom environment blocks.
+    const rdcstr captureExecutable = Process::GetEnvVariable("YEECAPTURE_CAPTURE_EXECUTABLE");
+
     // patch the environment string to remove vulkan layer variable
     if(unicode_env)
     {
@@ -310,13 +321,24 @@ private:
       while(*cur)
       {
         // if it is NOT the vulkan env var, append it to our block
-        if(wcsncmp(cur, CONCAT(L, RENDERDOC_VULKAN_LAYER_VAR), sizeof(RENDERDOC_VULKAN_LAYER_VAR) - 1))
+        const bool captureScope =
+            !captureExecutable.empty() &&
+            _wcsnicmp(cur, L"YEECAPTURE_CAPTURE_EXECUTABLE=",
+                      wcslen(L"YEECAPTURE_CAPTURE_EXECUTABLE=")) == 0;
+        if(!captureScope &&
+           wcsncmp(cur, CONCAT(L, RENDERDOC_VULKAN_LAYER_VAR), sizeof(RENDERDOC_VULKAN_LAYER_VAR) - 1))
         {
           envW += cur;
           envW.push_back(L'\0');
         }
 
         cur += wcslen(cur) + 1;
+      }
+
+      if(!captureExecutable.empty())
+      {
+        envW += StringFormat::UTF82Wide("YEECAPTURE_CAPTURE_EXECUTABLE=" + captureExecutable).c_str();
+        envW.push_back(L'\0');
       }
 
       // append the extra \0 to terminate the block
@@ -333,13 +355,24 @@ private:
       while(*cur)
       {
         // if it is NOT the vulkan env var, append it to our block
-        if(strncmp(cur, RENDERDOC_VULKAN_LAYER_VAR, sizeof(RENDERDOC_VULKAN_LAYER_VAR) - 1))
+        const bool captureScope =
+            !captureExecutable.empty() &&
+            _strnicmp(cur, "YEECAPTURE_CAPTURE_EXECUTABLE=",
+                     strlen("YEECAPTURE_CAPTURE_EXECUTABLE=")) == 0;
+        if(!captureScope &&
+           strncmp(cur, RENDERDOC_VULKAN_LAYER_VAR, sizeof(RENDERDOC_VULKAN_LAYER_VAR) - 1))
         {
           envA += cur;
           envA.push_back('\0');
         }
 
         cur += strlen(cur) + 1;
+      }
+
+      if(!captureExecutable.empty())
+      {
+        envA += "YEECAPTURE_CAPTURE_EXECUTABLE=" + captureExecutable;
+        envA.push_back('\0');
       }
 
       // append the extra \0 to terminate the block

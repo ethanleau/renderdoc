@@ -37,12 +37,21 @@ LibraryHook::LibraryHook()
   LibList().push_back(this);
 }
 
-void LibraryHooks::RegisterHooks()
+static bool processTrackingOnlyMode = false;
+
+bool LibraryHooks::IsProcessTrackingOnly()
 {
+  return processTrackingOnlyMode;
+}
+
+void LibraryHooks::RegisterHooks(bool processTrackingOnly)
+{
+  processTrackingOnlyMode = processTrackingOnly;
   BeginHookRegistration();
 
   for(LibraryHook *lib : LibList())
-    lib->RegisterHooks();
+    if(!processTrackingOnlyMode || lib->IsProcessTrackingHook())
+      lib->RegisterHooks();
 
   EndHookRegistration();
 }
@@ -50,11 +59,13 @@ void LibraryHooks::RegisterHooks()
 void LibraryHooks::RemoveHookCallbacks()
 {
   for(LibraryHook *lib : LibList())
-    lib->RemoveHooks();
+    if(!processTrackingOnlyMode || lib->IsProcessTrackingHook())
+      lib->RemoveHooks();
 }
 
 void LibraryHooks::OptionsUpdated()
 {
   for(LibraryHook *lib : LibList())
-    lib->OptionsUpdated();
+    if(!processTrackingOnlyMode || lib->IsProcessTrackingHook())
+      lib->OptionsUpdated();
 }

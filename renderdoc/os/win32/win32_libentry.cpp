@@ -67,7 +67,13 @@ static BOOL add_hooks()
 
   RDCLOG("Loading into %ls", curFile);
 
-  LibraryHooks::RegisterHooks();
+  const rdcstr captureExecutable = strlower(Process::GetEnvVariable("YEECAPTURE_CAPTURE_EXECUTABLE"));
+  const bool processTrackingOnly = !captureExecutable.empty() && f != captureExecutable;
+  if(!captureExecutable.empty())
+    RDCLOG("YeeCapture capture scope v1: process=%s target=%s mode=%s", f.c_str(),
+           captureExecutable.c_str(), processTrackingOnly ? "process-tracking-only" : "graphics-capture");
+
+  LibraryHooks::RegisterHooks(processTrackingOnly);
 
   return TRUE;
 }
