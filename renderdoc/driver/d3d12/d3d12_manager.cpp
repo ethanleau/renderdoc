@@ -734,6 +734,7 @@ D3D12RTManager::D3D12RTManager(WrappedID3D12Device *device,
 
 D3D12RTManager::~D3D12RTManager()
 {
+  ClearPendingCallbacks();
   SAFE_RELEASE(ASSerialiseBuffer);
   SAFE_RELEASE(m_accStructPatchInfo.m_rootSignature);
   SAFE_RELEASE(m_accStructPatchInfo.m_pipeline);
@@ -1230,15 +1231,108 @@ void D3D12RTManager::AddBuildTimer(uint32_t q, uint64_t size)
   }
 }
 
-void D3D12RTManager::AddPendingCallbacks(ID3D12Fence *fence, UINT64 waitValue,
-                                         const rdcarray<std::function<bool()>> &callbacks)
+void D3D12RTManager::AddPendingCallbacks(ResourceId queue, ID3D12Fence *fence, UINT64 waitValue,
+                                         const rdcarray<D3D12ASCallback> &callbacks)
 {
   SCOPED_LOCK(m_PendingCallbacksLock);
-  for(const std::function<bool()> &cb : callbacks)
+  if(!m_LoggedASOrder)
   {
-    fence->AddRef();
-    m_PendingCallbacks.push_back({fence, waitValue, cb});
+    RDCLOG("D3D12_AS_ORDER policy=queue-dependencies-v1");
+    m_LoggedASOrder = true;
   }
+  PendingCallbacks *pending = new PendingCallbacks;
+  pending->queue = queue;
+  pending->fence = fence;
+  pending->fenceValue = waitValue;
+  pending->callbacks = callbacks;
+  if(!fence)
+  {
+    m_ASCallbacksFailed = true;
+    RDCERR("D3D12_AS_ORDER policy=queue-dependencies-v1 result=missing-completion-fence");
+  }
+  SAFE_ADDREF(fence);
+  m_PendingCallbacks.push_back(pending);
+}
+
+void D3D12RTManager::AddQueueSignal(ResourceId queue, ID3D12Fence *syncFence, UINT64 syncValue,
+                                    ID3D12Fence *completionFence, UINT64 completionValue)
+{
+  SCOPED_LOCK(m_PendingCallbacksLock);
+  PendingCallbacks *pending = new PendingCallbacks;
+  pending->type = PendingCallbacks::Signal;
+  pending->queue = queue;
+  pending->syncFence = syncFence;
+  pending->syncValue = syncValue;
+  pending->fence = completionFence;
+  pending->fenceValue = completionValue;
+  pending->signalSerial = m_NextSignalSerial++;
+  SAFE_ADDREF(syncFence);
+  SAFE_ADDREF(completionFence);
+  m_PendingCallbacks.push_back(pending);
+  m_PendingSignals.push_back(pending);
+}
+
+void D3D12RTManager::AddQueueWait(ResourceId queue, ID3D12Fence *syncFence, UINT64 syncValue,
+                                  bool alreadySatisfied)
+{
+  SCOPED_LOCK(m_PendingCallbacksLock);
+  PendingCallbacks *pending = new PendingCallbacks;
+  pending->type = PendingCallbacks::Wait;
+  pending->queue = queue;
+  pending->syncFence = syncFence;
+  pending->syncValue = syncValue;
+  pending->satisfied = alreadySatisfied;
+  pending->firstFutureSignal = m_NextSignalSerial;
+  SAFE_ADDREF(syncFence);
+  for(PendingCallbacks *signal : m_PendingSignals)
+  {
+    if(signal->syncFence == syncFence && signal->syncValue >= syncValue)
+    {
+      pending->eligibleSignals.push_back(signal->signalSerial);
+      pending->satisfied |= signal->metadataReady;
+    }
+  }
+  m_PendingCallbacks.push_back(pending);
+}
+
+void D3D12RTManager::CPUSignal(ID3D12Fence *fence, UINT64 value)
+{
+  SCOPED_LOCK(m_PendingCallbacksLock);
+  // Only existing waits observe this signal. A later Wait must observe a rewound native fence,
+  // rather than treating a previous high-water mark as its completion condition.
+  for(PendingCallbacks *pending : m_PendingCallbacks)
+    if(pending->type == PendingCallbacks::Wait && pending->syncFence == fence &&
+       pending->syncValue <= value)
+      pending->satisfied = true;
+}
+
+void D3D12RTManager::ClearPendingCallbacks()
+{
+  SCOPED_LOCK(m_PendingCallbacksLock);
+  for(PendingCallbacks *pending : m_PendingCallbacks)
+    if(pending->type != PendingCallbacks::Signal)
+      delete pending;
+  m_PendingCallbacks.clear();
+  for(PendingCallbacks *signal : m_PendingSignals)
+    delete signal;
+  m_PendingSignals.clear();
+}
+
+bool D3D12RTManager::FinishPendingCallbacks()
+{
+  SCOPED_LOCK(m_PendingCallbacksLock);
+  CheckPendingCallbacks();
+  if(m_ASCallbacksFailed || !m_PendingCallbacks.empty())
+  {
+    RDResult err;
+    SET_ERROR_RESULT(err, ResultCode::InternalError,
+                     "AS metadata could not be completed in queue dependency order");
+    m_wrappedDevice->ReportFatalError(err);
+    RDCERR("D3D12_AS_ORDER policy=queue-dependencies-v1 result=incomplete pending=%zu",
+           m_PendingCallbacks.size());
+    return false;
+  }
+  return true;
 }
 
 void D3D12RTManager::TickASManagement()
@@ -1535,31 +1629,108 @@ void D3D12RTManager::CheckASCaching()
 
 void D3D12RTManager::CheckPendingCallbacks()
 {
-  std::map<ID3D12Fence *, UINT64> fenceValues;
   SCOPED_LOCK(m_PendingCallbacksLock);
-
-  if(m_PendingCallbacks.empty())
-    return;
-
-  for(size_t i = 0; i < m_PendingCallbacks.size(); i++)
+  std::map<ID3D12Fence *, UINT64> fenceValues;
+  auto completedValue = [&fenceValues](ID3D12Fence *fence) {
+    auto it = fenceValues.find(fence);
+    if(it == fenceValues.end())
+      it = fenceValues.insert({fence, fence->GetCompletedValue()}).first;
+    return it->second;
+  };
+  bool progress = true;
+  while(progress)
   {
-    PendingCallbacks &build = m_PendingCallbacks[i];
-
-    // first time we see each fence, get the completed value
-    if(fenceValues[build.fence] == 0)
-      fenceValues[build.fence] = build.fence->GetCompletedValue();
-
-    // if this fence has been satisfied, release our ref (so it will also get removed below) and call the callback
-    if(fenceValues[build.fence] >= build.fenceValue)
+    progress = false;
+    std::set<ResourceId> blockedQueues;
+    for(size_t i = 0; i < m_PendingCallbacks.size();)
     {
-      SAFE_RELEASE(build.fence);
-      build.callback();
-
-      // swap with last if this isn't already last - we don't need to keep order
-      if(i < m_PendingCallbacks.size() - 1)
-        std::swap(build, m_PendingCallbacks.back());
-      m_PendingCallbacks.pop_back();
+      PendingCallbacks *pending = m_PendingCallbacks[i];
+      if(blockedQueues.count(pending->queue))
+      {
+        i++;
+        continue;
+      }
+      bool ready = true;
+      if(pending->type == PendingCallbacks::Submission)
+      {
+        UINT64 completed = pending->fence ? completedValue(pending->fence) : 0;
+        if(completed == UINT64_MAX)
+        {
+          m_ASCallbacksFailed = true;
+          ClearPendingCallbacks();
+          RDCERR("D3D12_AS_ORDER policy=queue-dependencies-v1 result=device-removed");
+          return;
+        }
+        ready = completed >= pending->fenceValue;
+      }
+      else if(pending->type == PendingCallbacks::Wait)
+      {
+        ready = pending->satisfied;
+      }
+      if(!ready)
+      {
+        blockedQueues.insert(pending->queue);
+        i++;
+        continue;
+      }
+      m_PendingCallbacks.erase(i);
+      progress = true;
+      if(pending->type == PendingCallbacks::Signal)
+      {
+        // Preceding AS bookkeeping is now visible. Consumers still check their own GPU fence.
+        pending->metadataReady = true;
+        for(PendingCallbacks *wait : m_PendingCallbacks)
+          if(wait->type == PendingCallbacks::Wait && wait->syncFence == pending->syncFence &&
+             wait->syncValue <= pending->syncValue &&
+             (pending->signalSerial >= wait->firstFutureSignal ||
+              wait->eligibleSignals.contains(pending->signalSerial)))
+            wait->satisfied = true;
+      }
+      else
+      {
+        for(D3D12ASCallback &callback : pending->callbacks)
+          if(!callback.Execute())
+          {
+            m_ASCallbacksFailed = true;
+            RDCERR("D3D12_AS_ORDER policy=queue-dependencies-v1 result=callback-failed");
+          }
+        delete pending;
+      }
     }
+    if(!progress)
+    {
+      // Shared fences can be signalled outside this device/process. Check them only after
+      // locally ready producers have run, without bypassing an unresolved local signal.
+      for(PendingCallbacks *wait : m_PendingCallbacks)
+      {
+        if(wait->type != PendingCallbacks::Wait || wait->satisfied)
+          continue;
+        bool localProducer = false;
+        for(PendingCallbacks *signal : m_PendingSignals)
+          if(signal->syncFence == wait->syncFence && signal->syncValue >= wait->syncValue &&
+             !signal->metadataReady &&
+             (signal->signalSerial >= wait->firstFutureSignal ||
+              wait->eligibleSignals.contains(signal->signalSerial)))
+            localProducer = true;
+        UINT64 completed = completedValue(wait->syncFence);
+        if(!localProducer && completed != UINT64_MAX && completed >= wait->syncValue)
+        {
+          wait->satisfied = true;
+          progress = true;
+        }
+      }
+    }
+  }
+  for(size_t i = 0; i < m_PendingSignals.size();)
+  {
+    PendingCallbacks *signal = m_PendingSignals[i];
+    if(signal->metadataReady && completedValue(signal->fence) >= signal->fenceValue)
+    {
+      delete signal;
+      m_PendingSignals.erase(i);
+    }
+    else
+      i++;
   }
 }
 

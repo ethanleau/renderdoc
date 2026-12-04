@@ -953,6 +953,9 @@ WrappedID3D12Device::~WrappedID3D12Device()
   for(size_t i = 0; i < m_QueueFences.size(); i++)
     SAFE_RELEASE(m_QueueFences[i]);
 
+  // Drop callback-owned resources while the resource manager and device are still usable.
+  GetResourceManager()->GetRTManager()->ClearPendingCallbacks();
+
   for(auto it = m_UploadBuffers.begin(); it != m_UploadBuffers.end(); ++it)
   {
     SAFE_RELEASE(it->second);
@@ -2907,6 +2910,7 @@ void WrappedID3D12Device::StartFrameCapture(DeviceOwnedWindow devWnd)
 
     // wait until we've synced all queues to check for these
     GetResourceManager()->GetRTManager()->TickASManagement();
+    GetResourceManager()->GetRTManager()->FinishPendingCallbacks();
     GetResourceManager()->GetRTManager()->FlushDiskCacheThread();
 
     GetResourceManager()->PrepareInitialContents();
@@ -3031,6 +3035,13 @@ bool WrappedID3D12Device::EndFrameCapture(DeviceOwnedWindow devWnd)
     SCOPED_WRITELOCK(m_CapTransitionLock);
     EndCaptureFrame();
 
+    // AS bookkeeping follows queue dependencies and may still be pending after the last
+    // application submission. Publish it while the frame is active, before selecting resources
+    // and serialising the capture.
+    DeviceWaitForIdle();
+    GetResourceManager()->GetRTManager()->TickASManagement();
+    GetResourceManager()->GetRTManager()->FinishPendingCallbacks();
+
     queues = m_Queues;
 
     refBuffers.swap(m_RefBuffers);
@@ -3051,8 +3062,6 @@ bool WrappedID3D12Device::EndFrameCapture(DeviceOwnedWindow devWnd)
       WrappedID3D12Resource::RefBuffers(GetResourceManager());
 
     m_State = CaptureState::BackgroundCapturing;
-
-    DeviceWaitForIdle();
   }
 
   rdcarray<MapState> maps = GetMaps();

@@ -838,9 +838,12 @@ void WrappedID3D12CommandQueue::ExecuteCommandListsInternal(UINT NumCommandLists
 
   if(!SkipRealExecute)
   {
+    D3D12RTManager *rt = GetResourceManager()->GetRTManager();
+    // Keep native queue submission and metadata registration in the same order across CPU threads.
+    SCOPED_LOCK(rt->ASSubmissionLock());
     SERIALISE_TIME_CALL(m_pReal->ExecuteCommandLists(NumCommandLists, unwrapped));
 
-    rdcarray<std::function<bool()>> pendingCallbacks;
+    rdcarray<D3D12ASCallback> pendingCallbacks;
 
     for(UINT i = 0; i < NumCommandLists; i++)
     {
@@ -868,11 +871,11 @@ void WrappedID3D12CommandQueue::ExecuteCommandListsInternal(UINT NumCommandLists
       // results are available, since we could submit a build on one queue and then a dependent
       // build on another queue later once it's finished without any intermediate submissions on the
       // first queue. For that reason we pass these to the RT handler to hold onto, and tick it
-      GetResourceManager()->GetRTManager()->AddPendingCallbacks(fence, m_RayFenceValue,
-                                                                pendingCallbacks);
-
-      // add the signal for those callbacks to wait on
-      HRESULT hr = m_pReal->Signal(fence, m_RayFenceValue++);
+      // Retain the callbacks even if the internal Signal fails: submitted GPU work can still
+      // reference their buffers. A later completion or device teardown will release them safely.
+      UINT64 completionValue = m_RayFenceValue++;
+      rt->AddPendingCallbacks(GetResourceID(), fence, completionValue, pendingCallbacks);
+      HRESULT hr = m_pReal->Signal(fence, completionValue);
       CHECK_HR(m_pDevice, hr);
       RDCASSERTEQUAL(hr, S_OK);
     }
@@ -1025,6 +1028,7 @@ void WrappedID3D12CommandQueue::ExecuteCommandListsInternal(UINT NumCommandLists
 
     if(!rayDispatches.empty())
     {
+      SCOPED_LOCK(GetResourceManager()->GetRTManager()->ASSubmissionLock());
       for(PatchedRayDispatch::Resources &ray : rayDispatches)
         ray.fenceValue = m_RayFenceValue;
 
@@ -1412,7 +1416,21 @@ bool WrappedID3D12CommandQueue::Serialise_Signal(SerialiserType &ser, ID3D12Fenc
 HRESULT STDMETHODCALLTYPE WrappedID3D12CommandQueue::Signal(ID3D12Fence *pFence, UINT64 Value)
 {
   HRESULT ret;
-  SERIALISE_TIME_CALL(ret = m_pReal->Signal(Unwrap(pFence), Value));
+  {
+    D3D12RTManager *rt = GetResourceManager()->GetRTManager();
+    SCOPED_LOCK(rt->ASSubmissionLock());
+    SERIALISE_TIME_CALL(ret = m_pReal->Signal(Unwrap(pFence), Value));
+    if(SUCCEEDED(ret) && IsCaptureMode(m_State))
+    {
+      ID3D12Fence *completionFence = GetCallbackFence();
+      UINT64 completionValue = m_RayFenceValue++;
+      HRESULT hr = m_pReal->Signal(completionFence, completionValue);
+      CHECK_HR(m_pDevice, hr);
+      if(SUCCEEDED(hr))
+        rt->AddQueueSignal(GetResourceID(), Unwrap(pFence), Value, completionFence, completionValue);
+      rt->TickASManagement();
+    }
+  }
 
   if(IsActiveCapturing(m_State))
   {
@@ -1450,7 +1468,20 @@ bool WrappedID3D12CommandQueue::Serialise_Wait(SerialiserType &ser, ID3D12Fence 
 HRESULT STDMETHODCALLTYPE WrappedID3D12CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Value)
 {
   HRESULT ret;
-  SERIALISE_TIME_CALL(ret = m_pReal->Wait(Unwrap(pFence), Value));
+  {
+    D3D12RTManager *rt = GetResourceManager()->GetRTManager();
+    SCOPED_LOCK(rt->ASSubmissionLock());
+    UINT64 completed = pFence ? Unwrap(pFence)->GetCompletedValue() : 0;
+    // Drain bookkeeping for work known to have finished before observing an already satisfied wait.
+    rt->TickASManagement();
+    SERIALISE_TIME_CALL(ret = m_pReal->Wait(Unwrap(pFence), Value));
+    if(SUCCEEDED(ret) && IsCaptureMode(m_State))
+    {
+      rt->AddQueueWait(GetResourceID(), Unwrap(pFence), Value,
+                       completed != UINT64_MAX && completed >= Value);
+      rt->TickASManagement();
+    }
+  }
 
   if(IsActiveCapturing(m_State))
   {

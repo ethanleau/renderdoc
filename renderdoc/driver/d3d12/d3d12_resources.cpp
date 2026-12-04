@@ -30,6 +30,20 @@
 #include "d3d12_rootsig.h"
 #include "d3d12_shader_cache.h"
 
+HRESULT STDMETHODCALLTYPE WrappedID3D12Fence::Signal(UINT64 Value)
+{
+  D3D12RTManager *rt = m_pDevice->GetResourceManager()->GetRTManager();
+  SCOPED_LOCK(rt->ASSubmissionLock());
+  rt->TickASManagement();
+  HRESULT ret = m_pReal->Signal(Value);
+  if(SUCCEEDED(ret) && IsCaptureMode(m_pDevice->GetState()))
+  {
+    rt->CPUSignal(m_pReal, Value);
+    rt->TickASManagement();
+  }
+  return ret;
+}
+
 GPUAddressRangeTracker WrappedID3D12Resource::m_Addresses;
 std::map<WrappedID3D12PipelineState::DXBCKey, WrappedID3D12Shader *> WrappedID3D12Shader::m_Shaders;
 bool WrappedID3D12Shader::m_InternalResources = false;

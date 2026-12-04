@@ -26,7 +26,8 @@
 13. Windows `GetProcAddress` hook 在内部模块查询后恢复调用方原有错误码再调用原生 API，并保留其返回后的错误状态，避免无条件清零线程错误码。
 14. Windows 普通 IAT hook 以槽中已解析的函数地址选择 hook，导入名称仅用于区分实际地址相同的别名；支持名称表缺失/错位以及运行时重绑，不再因前一个槽已安装 hook 就跳过后续槽。诊断标记为 `IAT binding mismatch`。
 15. Windows `yeecapturecmd capture --capture-exe=<exe basename>` 可只在指定进程注册图形 hooks，其他进程仅注册 Win32 子进程跟踪 hooks；该选择通过捕获进程环境继承，默认关闭。
-16. D3D12 回放在复制可能超出记录范围的 BLAS 前查询真实尺寸，拒绝越界恢复并输出 `D3D12_AS_REPLAY_SIZE policy=validate-before-copy-v1`。捕获端 AS 时序修改仍为未提交实验，不属于此功能。
+16. D3D12 回放在复制可能超出记录范围的 BLAS 前查询真实尺寸，拒绝越界恢复并输出 `D3D12_AS_REPLAY_SIZE policy=validate-before-copy-v1`。
+17. D3D12 AS 捕获元数据遵循同队列顺序及跨队列 Wait/Signal 依赖，延后解析 COMPACT 源输入，持有回调所需资源，并在截帧边界检查剩余回调。诊断标记为 `D3D12_AS_ORDER policy=queue-dependencies-v1`。
 
 ## 当前提交记录
 
@@ -48,6 +49,7 @@
 | 按主题定位 | `Scope graphics capture to a selected executable` | capture-exe 参数、进程跟踪模式与 ANSI/Unicode 子环境继承 |
 | 按主题定位 | `Validate rebuilt BLAS size before replay copy` | 独立重建缓存、current-size 读回及越界复制前失败 |
 | 按主题定位 | `Unify game attachment workflows and recipes` | attach-game 统一入口、游戏配方、launcher 筛选和既有 PID 验证 |
+| 按主题定位 | `Order D3D12 AS metadata by queue dependencies` | AS build/copy 顺序、CPU/GPU fence 依赖、回调生命周期及自动捕获回放回归 |
 
 ## 兼容性策略与诊断
 
@@ -88,9 +90,9 @@ Streamline 观察到的私有 D3D12 device interface `10b90151-4435-4004-9fad-19
 
 回放先在独立缓存中重建 BLAS。当 prebuild 上界大于记录的 AS 范围时，先查询真实 current size，再决定是否 CLONE 到原有子分配位置。超出范围返回 `APIReplayFailed` 和具体 ResourceId/尺寸，不继续覆盖相邻 AS。诊断标记为 `D3D12_AS_REPLAY_SIZE policy=validate-before-copy-v1`。此校验用于阻止错误恢复，不能修复旧 RDC 中已经错配的几何输入；也不能用扩大目标空间或跳过 TLAS 构建声称恢复了原始画面。
 
-捕获端待完成：本地实验把 build/copy 元数据统一延后到 GPU fence 完成，并在 COMPACT 回调中解析源输入、截帧结束前处理剩余回调。这三处源码修改尚未提交，不能将其视为当前提交版已经具备的修复。
+捕获端将 build/COMPACT/CLONE 元数据延后到对应 GPU 提交完成后处理。各队列保持内部顺序，Wait 依赖 Signal 之前的元数据完成；独立队列可继续推进。CPU Signal 只满足已有等待，不把历史最大 fence 值当成新等待的完成条件。COMPACT 在依赖已发布后解析源输入；命令列表 Reset/释放不会丢失已提交回调，未提交回调取消时释放输入，设备销毁前清理剩余持有资源。
 
-2026-10-18 静态审查确认未提交的捕获端实验方案仍有跨队列顺序缺口：实验方案的全局回调数组按 CPU 注册顺序处理，未记录应用的跨队列 Wait/Signal 依赖。若 CPU 先提交队列 A 的等待及 AS copy，再提交队列 B 的源 AS build 和 signal，GPU 实际先 build 后 copy，当前元数据处理却可能先 copy 后 build。即使两个内部 fence 均已完成，注册顺序也不能代表依赖顺序。已有四组独立回归仅使用单队列；这条边界尚未实机复现，不能据此断言当前 COD 帧已受影响。提交该 AS 时序改动前，应补充反向提交的双队列回归，并修正为尊重同队列顺序及跨队列同步依赖；不能简单恢复无序 swap/pop。
+2026-12-05 双队列复现确认旧实验的全局 CPU 注册顺序不正确：先提交等待/复制的消费者，再提交 build/signal 的生产者，原生 AS 为 2,560 bytes，旧捕获重建为 70,016 bytes。现改为按队列依赖处理，截帧开始/结束在 GPU 同步后检查元数据是否完成；回调失败或依赖未完成会使捕获失败。日志中的 `D3D12_AS_ORDER policy=queue-dependencies-v1 result=...` 用于定位失败。测试入口见 [AS 时序回归](../util/test/yeecapture/as_ordering/README.md)。这项修复不恢复旧 RDC 的错误输入，也不单独证明 COD 关卡兼容性。
 
 ### Target-control capture 与 game attach
 
@@ -117,9 +119,11 @@ COD 使用 [platform launch wrapper 路线](../.agents/skills/attach-game/refere
 
 ## 已验证行为
 
+2026-12-05 AS 时序回归：x64 Release DLL/CLI 构建通过，本机使用完整 LTCG 避开增量链接的调试信息损坏；旧错误捕获仍以尺寸不匹配返回 1。12 组真实 DXR 捕获/回放覆盖源地址复用、首次 build、COMPACT→CLONE、帧内 build、双队列正反提交、三队列传递、CPU/GPU fence 回退、提交后 Reset、GPU 完成后释放命令列表/源资源、取消未提交 build，以及截帧结束前不做 CPU 等待。测试逐项断言原生与回放的实际 AS 尺寸相等，并检查时序日志；在本机均为 2,560 bytes。没有重新启动 COD 或验证其新关卡 RDC。
+
 2026-12-04 分批提交验证：排除三处未提交的捕获端 AS 时序修改后，独立 x64 Release DLL/CLI 构建通过；三种捕获范围下的原生 API 对照、四组 IAT 调用及包装检查通过，非法 capture-exe 路径返回 1。错误 AS 捕获因 70,016/2,560-byte 尺寸差异被拒绝，合法 AS 捕获单次回放返回 0。此次没有重新运行真实游戏附加或跨队列 AS 捕获。
 
-COD SP26 历史已验证战役附加与原生 RDC 写盘；捕获后持续稳定性、新关卡回放及捕获端 AS 跨队列顺序仍未结案。日常操作见 [COD 配方](../.agents/skills/attach-game/references/games/cod-sp26.md)。
+COD SP26 历史已验证战役附加与原生 RDC 写盘；捕获后持续稳定性、新关卡回放仍未结案。AS 跨队列元数据修复已通过独立回归，仍需按具体游戏场景验收。日常操作见 [COD 配方](../.agents/skills/attach-game/references/games/cod-sp26.md)。
 
 2026-12-04 skill 整理静态检查：七个 PowerShell 脚本解析通过；AFOP 两个专用脚本与迁移前内容一致。此次目录整理未重新运行游戏 attach/capture/replay。
 

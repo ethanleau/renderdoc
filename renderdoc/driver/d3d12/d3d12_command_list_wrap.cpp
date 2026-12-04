@@ -417,10 +417,6 @@ HRESULT WrappedID3D12GraphicsCommandList::ResetInternal(ID3D12CommandAllocator *
     m_ImmediateCallbacks.clear();
     m_PendingCallbacks.clear();
 
-    for(std::function<void()> &func : m_UnusedCleanupCallbacks)
-      func();
-    m_UnusedCleanupCallbacks.clear();
-
     m_CaptureComputeState = D3D12RenderState();
     m_CaptureComputeState.m_ResourceManager = GetResourceManager();
 

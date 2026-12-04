@@ -729,13 +729,37 @@ void WrappedID3D12GraphicsCommandList::ExecuteMetaCommand(
   RDCERR("ExecuteMetaCommand called but no meta commands reported!");
 }
 
-bool WrappedID3D12GraphicsCommandList::ProcessASBuildAfterSubmission(
-    ResourceId destASBId, D3D12BufferOffset destASBOffset, ResourceId dstASId,
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type, UINT64 byteSize, ASBuildData *buildData)
+// Pending AS metadata may outlive both the recording command list and the application's resource
+// references. Account these as device-owned refs so unfinished work does not keep the device alive.
+static std::shared_ptr<WrappedID3D12Resource> HoldASBuffer(WrappedID3D12Device *device, ResourceId id)
 {
-  D3D12ResourceManager *rm = m_pDevice->GetResourceManager();
+  WrappedID3D12Resource *resource = device->GetResourceManager()->GetResAs<WrappedID3D12Resource>(id);
+  if(!resource)
+    return {};
+  resource->AddRef();
+  resource->AddInternalRef();
+  device->InternalRef();
+  return std::shared_ptr<WrappedID3D12Resource>(resource, [device](WrappedID3D12Resource *held) {
+    held->ReleaseInternalRef();
+    device->InternalRelease();
+    held->Release();
+  });
+}
+
+bool WrappedID3D12GraphicsCommandList::ProcessASBuildAfterSubmission(
+    WrappedID3D12Device *device, ResourceId destASBId, D3D12BufferOffset destASBOffset,
+    ResourceId dstASId, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type, UINT64 byteSize,
+    ASBuildData *buildData)
+{
+  D3D12ResourceManager *rm = device->GetResourceManager();
 
   WrappedID3D12Resource *dstASB = rm->GetResAs<WrappedID3D12Resource>(destASBId);
+  if(!dstASB)
+  {
+    SAFE_RELEASE(buildData);
+    RDCERR("Couldn't find destination acceleration structure buffer");
+    return false;
+  }
 
   // unconditionally create a new AS at this location, never allow re-use even in the case of
   // in-place update builds. This makes it easier to track ASs and we will not run out of
@@ -756,12 +780,11 @@ bool WrappedID3D12GraphicsCommandList::ProcessASBuildAfterSubmission(
     record->AddParent(rm->GetResourceRecord(accStructAtDestOffset->GetBackingBufferResourceId()));
 
     // register this AS so its resource can be created during replay
-    m_pDevice->CreateAS(dstASB, destASBOffset, type, byteSize, accStructAtDestOffset);
+    device->CreateAS(dstASB, destASBOffset, type, byteSize, accStructAtDestOffset);
 
-    m_pDevice->AddForcedReference(record);
+    device->AddForcedReference(record);
     // in case we're currently capturing, immediately consider the AS as referenced
-    GetResourceManager()->MarkResourceFrameReferenced(accStructAtDestOffset->GetResourceID(),
-                                                      eFrameRef_Read);
+    rm->MarkResourceFrameReferenced(accStructAtDestOffset->GetResourceID(), eFrameRef_Read);
 
     if(buildData)
     {
@@ -774,6 +797,7 @@ bool WrappedID3D12GraphicsCommandList::ProcessASBuildAfterSubmission(
   }
   else
   {
+    SAFE_RELEASE(buildData);
     RDCERR("Unable to create acceleration structure");
     return false;
   }
@@ -1278,12 +1302,17 @@ void WrappedID3D12GraphicsCommandList::BuildRaytracingAccelerationStructure(
 
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type = pDesc->Inputs.Type;
 
+    // Keep builds in the same ordered stream as AS copies. Publishing every build at submission
+    // time would make an earlier copy from a reused address see a later build's inputs.
+    WrappedID3D12Device *device = m_pDevice;
+    auto destination = HoldASBuffer(device, asbWrappedResourceId);
     AddSubmissionASBuildCallback(
-        false,
-        [this, asbWrappedResourceId, asbWrappedResourceBufferOffset, dstASId, type, byteSize,
-         buildData]() {
-          return ProcessASBuildAfterSubmission(asbWrappedResourceId, asbWrappedResourceBufferOffset,
-                                               dstASId, type, byteSize, buildData);
+        true,
+        [device, destination, asbWrappedResourceId, asbWrappedResourceBufferOffset, dstASId, type,
+         byteSize, buildData]() {
+          return ProcessASBuildAfterSubmission(device, asbWrappedResourceId,
+                                               asbWrappedResourceBufferOffset, dstASId, type,
+                                               byteSize, buildData);
         },
         [buildData]() { buildData->Release(); });
 
@@ -1617,9 +1646,8 @@ void WrappedID3D12GraphicsCommandList::CopyRaytracingAccelerationStructure(
       m_pList4->EmitRaytracingAccelerationStructurePostbuildInfo(&desc, 1,
                                                                  &DestAccelerationStructureData);
 
-      ASBuildData *buildData = NULL;
-      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type =
-          D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+      ResourceId srcASBId;
+      D3D12BufferOffset srcASBOffset = 0;
       if(Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE)
       {
         RDCERR(
@@ -1628,46 +1656,53 @@ void WrappedID3D12GraphicsCommandList::CopyRaytracingAccelerationStructure(
       }
       else if(Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT)
       {
-        ResourceId srcASBId;
-        D3D12BufferOffset srcASBOffset;
-
         WrappedID3D12Resource::GetResIDFromAddr(SourceAccelerationStructureData, srcASBId,
                                                 srcASBOffset);
-
-        D3D12AccelerationStructure *accStructAtSrcOffset = NULL;
-
-        WrappedID3D12Resource *srcASB =
-            GetResourceManager()->GetResAs<WrappedID3D12Resource>(srcASBId);
-
-        // get the source AS, we should have this and can't proceed without it to give us the size
-        if(!srcASB->GetAccStructIfExist(srcASBOffset, &accStructAtSrcOffset))
-        {
-          RDCERR("Couldn't find source acceleration structure in AS copy");
-          return;
-        }
-
-        // get a new refcount for this build data, it will be shared by the new copy (the old AS is
-        // likely to be deleted and release its own ref)
-        SAFE_ADDREF(accStructAtSrcOffset->buildData);
-        buildData = accStructAtSrcOffset->buildData;
-        type = accStructAtSrcOffset->Type();
       }
 
-      auto PostBldExecute = [this, destASBId, destASBOffset, dstASId, type, sizeBuffer,
-                             buildData]() -> bool {
+      WrappedID3D12Device *device = m_pDevice;
+      auto destination = HoldASBuffer(device, destASBId);
+      auto sourceBuffer = srcASBId == ResourceId() ? std::shared_ptr<WrappedID3D12Resource>()
+                                                   : HoldASBuffer(device, srcASBId);
+      auto PostBldExecute = [device, destination, sourceBuffer, destASBId, destASBOffset, dstASId,
+                             srcASBId, srcASBOffset, sizeBuffer]() -> bool {
         UINT64 *size = (UINT64 *)sizeBuffer->Map();
+        if(!size)
+        {
+          sizeBuffer->Release();
+          return false;
+        }
         UINT64 destSize = *size;
         sizeBuffer->Unmap();
         sizeBuffer->Release();
 
-        return ProcessASBuildAfterSubmission(destASBId, destASBOffset, dstASId, type, destSize,
-                                             buildData);
+        ASBuildData *buildData = NULL;
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+
+        // Resolve the source after preceding builds/copies have completed their bookkeeping.
+        // At command recording time this address can still describe a previous AS, or no AS yet.
+        if(srcASBId != ResourceId())
+        {
+          WrappedID3D12Resource *srcASB =
+              device->GetResourceManager()->GetResAs<WrappedID3D12Resource>(srcASBId);
+          D3D12AccelerationStructure *source = NULL;
+          if(!srcASB || !srcASB->GetAccStructIfExist(srcASBOffset, &source))
+          {
+            RDCERR("Couldn't find source acceleration structure in AS copy");
+            return false;
+          }
+
+          buildData = source->buildData;
+          SAFE_ADDREF(buildData);
+          type = source->Type();
+        }
+
+        return ProcessASBuildAfterSubmission(device, destASBId, destASBOffset, dstASId, type,
+                                             destSize, buildData);
       };
 
-      AddSubmissionASBuildCallback(true, PostBldExecute, [buildData]() {
-        if(buildData)
-          buildData->Release();
-      });
+      AddSubmissionASBuildCallback(true, PostBldExecute, [sizeBuffer]() { sizeBuffer->Release(); });
     }
     else
     {
@@ -1683,17 +1718,21 @@ void WrappedID3D12GraphicsCommandList::CopyRaytracingAccelerationStructure(
       // directly processed then we need to defer this to wait until the source acceleration
       // structure is up to date. Deferring this should not cause a problem as we will still have it
       // up to date before any subsequent work that depends on it like beginning a capture.
+      WrappedID3D12Device *device = m_pDevice;
+      auto destination = HoldASBuffer(device, destASBId);
+      auto sourceBuffer = HoldASBuffer(device, srcASBId);
       AddSubmissionASBuildCallback(
           true,
-          [this, destASBId, destASBOffset, dstASId, srcASBId, srcASBOffset]() {
-            D3D12ResourceManager *resManager = m_pDevice->GetResourceManager();
+          [device, destination, sourceBuffer, destASBId, destASBOffset, dstASId, srcASBId,
+           srcASBOffset]() {
+            D3D12ResourceManager *resManager = device->GetResourceManager();
 
             D3D12AccelerationStructure *accStructAtSrcOffset = NULL;
 
             WrappedID3D12Resource *srcASB = resManager->GetResAs<WrappedID3D12Resource>(srcASBId);
 
             // get the source AS, we should have this and can't proceed without it to give us the size
-            if(!srcASB->GetAccStructIfExist(srcASBOffset, &accStructAtSrcOffset))
+            if(!srcASB || !srcASB->GetAccStructIfExist(srcASBOffset, &accStructAtSrcOffset))
             {
               RDCERR("Couldn't find source acceleration structure in AS copy");
               return false;
@@ -1703,7 +1742,7 @@ void WrappedID3D12GraphicsCommandList::CopyRaytracingAccelerationStructure(
             // is likely to be deleted and release its own ref)
             SAFE_ADDREF(accStructAtSrcOffset->buildData);
             return ProcessASBuildAfterSubmission(
-                destASBId, destASBOffset, dstASId, accStructAtSrcOffset->Type(),
+                device, destASBId, destASBOffset, dstASId, accStructAtSrcOffset->Type(),
                 accStructAtSrcOffset->Size(), accStructAtSrcOffset->buildData);
           },
           NULL);

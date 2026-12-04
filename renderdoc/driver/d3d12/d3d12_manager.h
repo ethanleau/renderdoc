@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "common/wrapped_pool.h"
 #include "core/core.h"
 #include "core/gpu_address_range_tracker.h"
@@ -1225,6 +1227,38 @@ DECLARE_REFLECTION_STRUCT(ASBuildData::RVATrianglesDesc);
 DECLARE_REFLECTION_STRUCT(ASBuildData::RVAAABBDesc);
 DECLARE_REFLECTION_STRUCT(ASBuildData::RTGeometryDesc);
 
+// A recorded callback owns its cancellation path until it is actually executed. Sharing the
+// state lets command-list reset, submission and device teardown transfer ownership safely.
+class D3D12ASCallback
+{
+  struct State
+  {
+    std::function<bool()> execute;
+    std::function<void()> cancel;
+    ~State()
+    {
+      if(cancel)
+        cancel();
+    }
+  };
+  std::shared_ptr<State> m_State;
+
+public:
+  D3D12ASCallback() = default;
+  D3D12ASCallback(const std::function<bool()> &execute, const std::function<void()> &cancel)
+      : m_State(new State{execute, cancel})
+  {
+  }
+  bool Execute()
+  {
+    if(!m_State)
+      return true;
+    // The execution path consumes its inputs, including when it returns failure.
+    m_State->cancel = std::function<void()>();
+    return !m_State->execute || m_State->execute();
+  }
+};
+
 class D3D12RTManager
 {
 public:
@@ -1271,8 +1305,16 @@ public:
                                               UINT64 ArgumentBufferOffset,
                                               ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset);
 
-  void AddPendingCallbacks(ID3D12Fence *fence, UINT64 waitValue,
-                           const rdcarray<std::function<bool()>> &callbacks);
+  Threading::CriticalSection &ASSubmissionLock() { return m_PendingCallbacksLock; }
+  void AddPendingCallbacks(ResourceId queue, ID3D12Fence *fence, UINT64 waitValue,
+                           const rdcarray<D3D12ASCallback> &callbacks);
+  void AddQueueSignal(ResourceId queue, ID3D12Fence *syncFence, UINT64 syncValue,
+                      ID3D12Fence *completionFence, UINT64 completionValue);
+  void AddQueueWait(ResourceId queue, ID3D12Fence *syncFence, UINT64 syncValue,
+                    bool alreadySatisfied);
+  void CPUSignal(ID3D12Fence *fence, UINT64 value);
+  void ClearPendingCallbacks();
+  bool FinishPendingCallbacks();
   void TickASManagement();
 
   // this disk cache is primarily single threaded - either the disk cache thread owns
@@ -1428,12 +1470,37 @@ private:
 
   struct PendingCallbacks
   {
-    ID3D12Fence *fence;
-    UINT64 fenceValue;
-    std::function<bool()> callback;
+    enum Type
+    {
+      Submission,
+      Signal,
+      Wait
+    } type = Submission;
+    ResourceId queue;
+    ID3D12Fence *fence = NULL;
+    UINT64 fenceValue = 0;
+    ID3D12Fence *syncFence = NULL;
+    UINT64 syncValue = 0;
+    uint64_t signalSerial = 0;
+    uint64_t firstFutureSignal = 0;
+    rdcarray<uint64_t> eligibleSignals;
+    rdcarray<D3D12ASCallback> callbacks;
+    bool satisfied = false;
+    bool metadataReady = false;
+    ~PendingCallbacks()
+    {
+      SAFE_RELEASE(fence);
+      SAFE_RELEASE(syncFence);
+    }
   };
   Threading::CriticalSection m_PendingCallbacksLock;
-  rdcarray<PendingCallbacks> m_PendingCallbacks;
+  rdcarray<PendingCallbacks *> m_PendingCallbacks;
+  // Signal records survive metadata execution until the GPU has passed the actual signal. This
+  // covers a Wait enqueued after its Signal but before that Signal reaches the GPU.
+  rdcarray<PendingCallbacks *> m_PendingSignals;
+  uint64_t m_NextSignalSerial = 1;
+  bool m_ASCallbacksFailed = false;
+  bool m_LoggedASOrder = false;
 };
 
 struct D3D12ResourceManagerConfiguration

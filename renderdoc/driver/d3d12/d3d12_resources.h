@@ -627,7 +627,7 @@ public:
     return m_pReal->SetEventOnCompletion(Value, hEvent);
   }
 
-  virtual HRESULT STDMETHODCALLTYPE Signal(UINT64 Value) { return m_pReal->Signal(Value); }
+  virtual HRESULT STDMETHODCALLTYPE Signal(UINT64 Value);
   //////////////////////////////
   // implement ID3D12Fence1
   virtual D3D12_FENCE_FLAGS STDMETHODCALLTYPE GetCreationFlags()

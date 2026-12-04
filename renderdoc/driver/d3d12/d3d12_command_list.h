@@ -201,9 +201,8 @@ private:
   static rdcstr GetChunkName(uint32_t idx);
   D3D12ResourceManager *GetResourceManager() { return m_pDevice->GetResourceManager(); }
 
-  rdcarray<std::function<bool()>> m_ImmediateCallbacks;
-  rdcarray<std::function<bool()>> m_PendingCallbacks;
-  rdcarray<std::function<void()>> m_UnusedCleanupCallbacks;
+  rdcarray<D3D12ASCallback> m_ImmediateCallbacks;
+  rdcarray<D3D12ASCallback> m_PendingCallbacks;
 public:
   ALLOCATE_WITH_WRAPPED_POOL(WrappedID3D12GraphicsCommandList);
 
@@ -259,30 +258,26 @@ public:
     if(callback)
     {
       if(waitForSubmission)
-        m_PendingCallbacks.push_back(callback);
+        m_PendingCallbacks.push_back(D3D12ASCallback(callback, cleanupCallback));
       else
-        m_ImmediateCallbacks.push_back(callback);
+        m_ImmediateCallbacks.push_back(D3D12ASCallback(callback, cleanupCallback));
     }
-
-    if(cleanupCallback)
-      m_UnusedCleanupCallbacks.push_back(cleanupCallback);
   }
 
   bool ExecuteImmediateCallbacks()
   {
     bool success = true;
 
-    for(std::function<bool()> &func : m_ImmediateCallbacks)
+    for(D3D12ASCallback &func : m_ImmediateCallbacks)
     {
-      success &= func();
+      success &= func.Execute();
     }
 
     m_ImmediateCallbacks.clear();
-    m_UnusedCleanupCallbacks.clear();
     return success;
   }
 
-  void TakeWaitingCallbacks(rdcarray<std::function<bool()>> &callbacks)
+  void TakeWaitingCallbacks(rdcarray<D3D12ASCallback> &callbacks)
   {
     callbacks.append(std::move(m_PendingCallbacks));
     m_PendingCallbacks.clear();
@@ -608,11 +603,12 @@ public:
                                  ID3D12GraphicsCommandList4 *unwrappedList,
                                  BakedCmdListInfo::PatchRaytracing *patchRaytracing);
 
-  bool ProcessASBuildAfterSubmission(ResourceId asbWrappedResourceId,
-                                     D3D12BufferOffset asbWrappedResourceBufferOffset,
-                                     ResourceId dstASId,
-                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type,
-                                     UINT64 byteSize, ASBuildData *buildData);
+  static bool ProcessASBuildAfterSubmission(WrappedID3D12Device *device,
+                                            ResourceId asbWrappedResourceId,
+                                            D3D12BufferOffset asbWrappedResourceBufferOffset,
+                                            ResourceId dstASId,
+                                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type,
+                                            UINT64 byteSize, ASBuildData *buildData);
 
   IMPLEMENT_FUNCTION_SERIALISED(
       virtual void STDMETHODCALLTYPE, BuildRaytracingAccelerationStructure,

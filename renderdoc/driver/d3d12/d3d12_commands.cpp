@@ -1453,9 +1453,8 @@ WrappedID3D12GraphicsCommandList::~WrappedID3D12GraphicsCommandList()
 {
   SAFE_RELEASE(m_AMDMarkers);
 
-  for(std::function<void()> &func : m_UnusedCleanupCallbacks)
-    func();
-  m_UnusedCleanupCallbacks.clear();
+  m_ImmediateCallbacks.clear();
+  m_PendingCallbacks.clear();
 
   if(m_pList)
     m_pDevice->GetResourceManager()->RemoveWrapper(this, m_pList);
