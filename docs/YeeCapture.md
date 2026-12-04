@@ -26,6 +26,7 @@
 13. Windows `GetProcAddress` hook 在内部模块查询后恢复调用方原有错误码再调用原生 API，并保留其返回后的错误状态，避免无条件清零线程错误码。
 14. Windows 普通 IAT hook 以槽中已解析的函数地址选择 hook，导入名称仅用于区分实际地址相同的别名；支持名称表缺失/错位以及运行时重绑，不再因前一个槽已安装 hook 就跳过后续槽。诊断标记为 `IAT binding mismatch`。
 15. Windows `yeecapturecmd capture --capture-exe=<exe basename>` 可只在指定进程注册图形 hooks，其他进程仅注册 Win32 子进程跟踪 hooks；该选择通过捕获进程环境继承，默认关闭。
+16. D3D12 回放在复制可能超出记录范围的 BLAS 前查询真实尺寸，拒绝越界恢复并输出 `D3D12_AS_REPLAY_SIZE policy=validate-before-copy-v1`。捕获端 AS 时序修改仍为未提交实验，不属于此功能。
 
 ## 当前提交记录
 
@@ -45,6 +46,7 @@
 | 按主题定位 | `Preserve native Windows and DXGI hook behavior` | 原生参数与输出语义、错误码、SEH 后递归状态清理 |
 | 按主题定位 | `Resolve Windows IAT hooks by bound function address` | 实际 IAT 地址选路、别名、缺失名称表与运行时重绑 |
 | 按主题定位 | `Scope graphics capture to a selected executable` | capture-exe 参数、进程跟踪模式与 ANSI/Unicode 子环境继承 |
+| 按主题定位 | `Validate rebuilt BLAS size before replay copy` | 独立重建缓存、current-size 读回及越界复制前失败 |
 
 ## 兼容性策略与诊断
 
@@ -81,6 +83,14 @@ Streamline 观察到的私有 D3D12 device interface `10b90151-4435-4004-9fad-19
 
 2026-09-24，CONTROL Resonant 的 DbgView 输出显示 NRI 选择 Device15，随后崩溃栈为 `NRI → WrappedID3D12CommandQueue::Signal → D3D12Core`，`Unwrap(pFence)` 后传入无效 fence 地址。验证发现仅拒绝 Device15 也不可行：该游戏附带的 NRI 虽然报告回退到 Device14，仍调用 vtable `+0x2b8`（Device15 的 `TryCreateConstantBufferView`），误入 `SetObjectAnnotation`，返回值 2 被当作成功 HRESULT，而 CBV 实际未创建。因此必须包装实际 Device15 接口，不能将“进程存活 + target-control 可连接”等同于正确捕获。
 
+### D3D12 光追 AS 回放尺寸校验
+
+回放先在独立缓存中重建 BLAS。当 prebuild 上界大于记录的 AS 范围时，先查询真实 current size，再决定是否 CLONE 到原有子分配位置。超出范围返回 `APIReplayFailed` 和具体 ResourceId/尺寸，不继续覆盖相邻 AS。诊断标记为 `D3D12_AS_REPLAY_SIZE policy=validate-before-copy-v1`。此校验用于阻止错误恢复，不能修复旧 RDC 中已经错配的几何输入；也不能用扩大目标空间或跳过 TLAS 构建声称恢复了原始画面。
+
+捕获端待完成：本地实验把 build/copy 元数据统一延后到 GPU fence 完成，并在 COMPACT 回调中解析源输入、截帧结束前处理剩余回调。这三处源码修改尚未提交，不能将其视为当前提交版已经具备的修复。
+
+2026-10-18 静态审查确认未提交的捕获端实验方案仍有跨队列顺序缺口：实验方案的全局回调数组按 CPU 注册顺序处理，未记录应用的跨队列 Wait/Signal 依赖。若 CPU 先提交队列 A 的等待及 AS copy，再提交队列 B 的源 AS build 和 signal，GPU 实际先 build 后 copy，当前元数据处理却可能先 copy 后 build。即使两个内部 fence 均已完成，注册顺序也不能代表依赖顺序。已有四组独立回归仅使用单队列；这条边界尚未实机复现，不能据此断言当前 COD 帧已受影响。提交该 AS 时序改动前，应补充反向提交的双队列回归，并修正为尊重同队列顺序及跨队列同步依赖；不能简单恢复无序 swap/pop。
+
 ### Target-control capture 与 early attach
 
 正式命令为：
@@ -99,6 +109,8 @@ yeecapturecmd targetcapture --target=<ID> [--frame=<N>] [--timeout=<seconds>] [-
 需要只捕获某个后代进程时，可在 Windows `capture` 命令配合 `--opt-hook-children --capture-exe=target.exe` 使用。名称按不区分大小写的完整 basename 匹配，不接受路径或列表；`YEECAPTURE_CAPTURE_EXECUTABLE` 仅设置到启动的捕获进程环境，并通过 ANSI/Unicode 子进程环境块继续传递。日志标记为 `YeeCapture capture scope v1`，区分 `process-tracking-only` 与 `graphics-capture`；非目标进程不注册图形或 Winsock hook，也不执行图形 hook 的 options/remove 回调，保留 loader 和进程创建跟踪。目标控制仍使用 YeeCapture 自身的 WSAStartup，正常配对的应用 WSAStartup/WSACleanup 不会撤销该引用。该选项不修改进程权限或游戏保护设置。
 
 ## 已验证行为
+
+2026-10-18 回放尺寸保护历史验证：含该保护的实验构建重放旧 COD frame17467 时，对 ResourceId::159435 的 445,056/286,080-byte 尺寸差异返回 APIReplayFailed；该次没有再次 device lost。此结果仅证明拒绝错误恢复，不表示修好了旧 RDC 或捕获端时序。
 
 2026-10-17 捕获范围历史验证：x64 Release DLL/CLI 构建通过；六组子进程 scope 回归覆盖默认/目标/非目标模式、大小写及环境继承，非法 basename 被拒绝。非目标不拦截 Winsock，目标控制保留自身的配对 WSA 引用。
 

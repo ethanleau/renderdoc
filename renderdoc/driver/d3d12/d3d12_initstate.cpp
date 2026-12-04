@@ -2366,6 +2366,28 @@ void D3D12ResourceManager::Apply_InitialState(ID3D12DeviceChild *res, D3D12Initi
 
         ResourceId id = as->GetResourceID();
 
+        // A copied AS can have a smaller recorded size than the prebuild upper bound. Query the
+        // rebuilt size before copying in that case: stale build inputs in older captures must not
+        // overwrite the next AS in a suballocated buffer and subsequently hang a TLAS build.
+        D3D12GpuBuffer *sizeReadback = NULL;
+        if(prebuild.ResultDataMaxSizeInBytes > as->Size())
+        {
+          sizeReadback = GetRTManager()->PostbuildReadbackBuffer;
+          if(sizeReadback)
+            sizeReadback->AddRef();
+          else
+            m_GPUBufferAllocator.Alloc(D3D12GpuBufferHeapType::CustomHeapWithUavCpuAccess,
+                                       D3D12GpuBufferHeapMemoryFlag::Default, 16, 256, &sizeReadback);
+          if(!sizeReadback)
+          {
+            RDResult err;
+            SET_ERROR_RESULT(err, ResultCode::APIReplayFailed,
+                             "Couldn't allocate BLAS replay size validation buffer");
+            m_Device->ReportFatalError(err);
+            return;
+          }
+        }
+
         UINT numPostBuilds = 0;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC postDesc[2] = {};
         if(GetRTManager()->PostbuildReadbackBuffer)
@@ -2378,11 +2400,55 @@ void D3D12ResourceManager::Apply_InitialState(ID3D12DeviceChild *res, D3D12Initi
               D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
           numPostBuilds++;
         }
+        if(sizeReadback && !GetRTManager()->PostbuildReadbackBuffer)
+        {
+          postDesc[0].DestBuffer = sizeReadback->Address();
+          postDesc[0].InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE;
+          numPostBuilds = 1;
+        }
 
         desc.DestAccelerationStructureData = data.cachedBuiltAS->Address();
         list->BuildRaytracingAccelerationStructure(&desc, numPostBuilds, postDesc);
 
         list->ResourceBarrier(1, &barrier);
+
+        if(sizeReadback)
+        {
+          m_Device->CloseInitialStateList();
+          m_Device->ExecuteLists(NULL, true);
+          m_Device->FlushLists(true);
+
+          if(m_Device->HasFatalError())
+          {
+            SAFE_RELEASE(sizeReadback);
+            return;
+          }
+
+          uint64_t *mappedSize = (uint64_t *)sizeReadback->Map();
+          uint64_t rebuiltSize = mappedSize ? *mappedSize : 0;
+          if(mappedSize)
+            sizeReadback->Unmap();
+          SAFE_RELEASE(sizeReadback);
+
+          if(rebuiltSize == 0 || rebuiltSize > as->Size())
+          {
+            RDResult err;
+            SET_ERROR_RESULT(
+                err, ResultCode::APIReplayFailed,
+                "BLAS %s rebuild needs %llu bytes but its captured AS range is %llu bytes. "
+                "The recorded acceleration structure inputs cannot safely be restored. Recapture "
+                "with the current YeeCapture build on the replay GPU/driver.",
+                ToStr(id).c_str(), rebuiltSize, as->Size());
+            RDCERR("D3D12_AS_REPLAY_SIZE policy=validate-before-copy-v1 id=%s rebuilt=%llu "
+                   "recorded=%llu", ToStr(id).c_str(), rebuiltSize, as->Size());
+            m_Device->ReportFatalError(err);
+            return;
+          }
+
+          list = m_Device->GetInitialStateList();
+          if(!list)
+            return;
+        }
 
         // copy to the real location
         list->CopyRaytracingAccelerationStructure(
