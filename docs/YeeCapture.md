@@ -113,13 +113,13 @@ yeecapturecmd targetcapture --target=<ID> [--frame=<N>] [--timeout=<seconds>] [-
 
 2026-10-18，skill 统一命名为 `attach-game`；early injection 是可选策略，名称不再限制为早期注入。共享流程、schema、排错说明与 `references/games` 案例分层维护，游戏首次成功或方法变化后更新对应参考及索引。原 AFOP 专用脚本只迁移目录，通用入口脚本改名为 `Attach-Game.ps1`；既有本地 profile、state 路径和标记保留。
 
-COD 使用 [platform launch wrapper 路线](../.agents/skills/attach-game/references/platform-launch-wrapper.md)：保留平台原游戏命令，从游戏启动链入口跟踪子进程，仅对渲染 exe 启用图形 hooks，再用 `-VerifyProcessId` 和指定 state 的 preflight 验证。此路线不是新增 profile mode，也不向共享平台客户端注入。具体参数见 [COD 参考](../.agents/skills/attach-game/references/games/cod-sp26.md)；AFOP 差异见 [AFOP 参考](../.agents/skills/attach-game/references/games/afop.md)。日常操作不依赖完整历史诊断文档。skill 分别记录 attach、原生 RDC 写盘、回放验证结果，手动截帧请求只做连接检查并确认游戏未停在错误窗口。
+COD 使用 [platform launch wrapper 路线](../.agents/skills/attach-game/references/platform-launch-wrapper.md)：保留平台原游戏命令，从游戏启动链入口跟踪子进程，仅对渲染 exe 启用图形 hooks，再用 `-VerifyProcessId` 和指定 state 的 preflight 验证。此路线不是新增 profile mode，也不向共享平台客户端注入。具体参数见 [COD 参考](../.agents/skills/attach-game/references/games/cod-sp26.md)；AFOP 差异见 [AFOP 参考](../.agents/skills/attach-game/references/games/afop.md)。skill 分别记录 attach、原生 RDC 写盘、回放验证结果，手动截帧请求只做连接检查并确认游戏未停在错误窗口。
 
 ## 已验证行为
 
-2026-12-04 分批提交验证：在独立源码目录中排除三处未提交的捕获端 AS 时序修改后，重新构建 x64 Release yeecapture.dll 与 yeecapturecmd.exe 通过。默认、目标（大小写匹配）、非目标三种模式的 LoadLibraryEx/CreateProcess/GetProcAddress/DXGI 异常后恢复结果与原生对照一致，capture-scope 日志分别确认 graphics-capture 和 process-tracking-only；非法 capture-exe 路径返回 1。IAT normal/swapped/no-lookup/rebound 四组真实调用及 factory 包装检查通过，并核对错绑诊断。旧 compact-before 捕获以 70,016/2,560-byte 尺寸差异明确失败，合法 compact-after-reuse 捕获单次回放返回 0。七个 PowerShell 脚本解析、相对文档链接和差异空白检查通过；此次未重新运行真实游戏附加或验证跨队列 AS 捕获。
+2026-12-04 分批提交验证：排除三处未提交的捕获端 AS 时序修改后，独立 x64 Release DLL/CLI 构建通过；三种捕获范围下的原生 API 对照、四组 IAT 调用及包装检查通过，非法 capture-exe 路径返回 1。错误 AS 捕获因 70,016/2,560-byte 尺寸差异被拒绝，合法 AS 捕获单次回放返回 0。此次没有重新运行真实游戏附加或跨队列 AS 捕获。
 
-COD SP26 历史诊断已归档至 [COD SP26 诊断记录](YeeCapture-COD-SP26.md)。2026-10-17 已验证正常启动链、目标 D3D12 attach 和原生 RDC 写盘；捕获后的持续稳定性未确认。2026-10-18 使用含未提交 AS 时序实验的构建再次写出 frame8314；新关卡 RDC 回放仍待验证。日常步骤见 [COD 配方](../.agents/skills/attach-game/references/games/cod-sp26.md)。
+COD SP26 历史已验证战役附加与原生 RDC 写盘；捕获后持续稳定性、新关卡回放及捕获端 AS 跨队列顺序仍未结案。日常操作见 [COD 配方](../.agents/skills/attach-game/references/games/cod-sp26.md)。
 
 2026-12-04 skill 整理静态检查：七个 PowerShell 脚本解析通过；AFOP 两个专用脚本与迁移前内容一致。此次目录整理未重新运行游戏 attach/capture/replay。
 
